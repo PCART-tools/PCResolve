@@ -59,6 +59,7 @@ class SingleFileCallCollectionMixin:
         location = self._call_location(node, func_name, parameters)
         self._snapshot_super_base_path(node, base, location)
         self._snapshot_call_assignment(func_name, location)
+        self._snapshot_inheritance_member(node, location)
         # Classify known Python-owned calls before deferred structured sources.
         # 先处理已知属于 Python 的调用，再处理需要延后解析的结构化来源。
         if direct_name and _is_unshadowed_builtin_call(self, node):
@@ -442,6 +443,7 @@ class SingleFileCallCollectionMixin:
         }
         record.update(location)
         self.api_calls.append(record)
+        self._defer_inheritance_member(record)
         self._collect_call_site(
             api_string, func_name, parameters, base, location)
 
@@ -957,12 +959,28 @@ class SingleFileCallCollectionMixin:
         func_str, args_str = self._get_call_parts(node)
         return f"{func_str}({args_str})"
 
+    ## Keep public call lists in AST field order after evaluation-order visits.
+    ## 按求值顺序访问后，保持公开调用列表原有的 AST 字段顺序。
+    #
+    #  @param start Beginning of the leading expressions.
+    #  @param middle Beginning of the function arguments, if any.
+    #  @param end End of the arguments, before any return annotation.
+    #  @param body Beginning of the body or comprehension element.
+    #  @return None.
+    def _restore_call_order(self, start, middle, end, body):
+        if start == middle and end == body:
+            return
+        for records in (self.api_calls, self.call_site_objects):
+            records[start:] = (records[middle:end] + records[body:]
+                               + records[start:middle] + records[end:body])
+
     ## Visit a Call node and record API calls from its chained prefix calls.
     ## 访问 Call 节点并记录其链式前缀中的 API 调用。
     #
     #  @param node The Call AST node.
     #  @return None.
     def visit_Call(self, node):
+        callees = self._inheritance_values(node.func) if isinstance(node.func, ast.Name) else ()
         self._mapping_facts.call(node)
         self._collect_argparse_destination(node)
         self._collect_callback_parameter_sources(node)
@@ -1007,7 +1025,8 @@ class SingleFileCallCollectionMixin:
                 "lineno": node.lineno,
                 "col_offset": node.col_offset,
             })
-        self.generic_visit(node)
+        self._visit_inheritance_arguments(node, callees)
+        self._inheritance_constructor(node, callees)
 
     ## Visit an Attribute access node and record the top-level origin.
     ## 访问属性节点并记录顶层来源。

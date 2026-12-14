@@ -50,7 +50,7 @@ class SingleFileAssignmentMixin:
     #  @param node The Assign or AnnAssign AST node.
     #  @param target_names Flat list of target name strings.
     #  @param field_target_names Instance-field targets used for bounded
-    #  @return The traced RHS source (right-hand value).
+    #  @return Traced RHS source and inheritance identity before target writes.
     def _visit_assignment(self, node, target_names,
                           field_target_names=None):
         # Capture imported-call identity before visiting can mutate bindings.
@@ -71,10 +71,15 @@ class SingleFileAssignmentMixin:
         right = self._local_method_assignment_source(node.value, right)
 
         # Visit after tracing the pre-assignment state, then publish the new bindings.
-        self.generic_visit(node)
+        self.visit(node.value)
+        inheritance_value = self._inheritance_assignment_value(node.value)
+        for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+            self._visit_inheritance_target(target, node.value)
+        if isinstance(node, ast.AnnAssign):
+            self.visit(node.annotation)
         self._update_assigned_call_sources(target_names, imported_call)
         self._update_call_assignment_funcs(node.value, target_names)
-        return right
+        return right, inheritance_value
 
     ## Trace the right-hand source, including positional result contracts.
     ## 追踪赋值右值，并优先应用参数依赖和位置返回契约。
@@ -250,7 +255,7 @@ class SingleFileAssignmentMixin:
         self._sync_assignment_container_kinds(
             node, container_kind, item_kind)
         targets, field_targets = self._assign_statement_target_names(node)
-        right = self._visit_assignment(node, targets, field_targets)
+        right, inheritance_value = self._visit_assignment(node, targets, field_targets)
         for target in node.targets:
             if isinstance(target, ast.Attribute):
                 self._invalidate_attribute_tuple_item_sources(target)
@@ -275,6 +280,7 @@ class SingleFileAssignmentMixin:
             self._record_subscript_item_kind(
                 target, subscript_value_kind)
             self._bind_mapping_value(target, mapping_value)
+            self._inheritance_assignment(target, inheritance_value, node.value)
         self._record_iterable_binding_source(node)
         self._collect_argparse_assignment(node)
 
@@ -725,7 +731,7 @@ class SingleFileAssignmentMixin:
         targets = self._annotated_assignment_target_names(node.target)
         field_targets = [
             name for name in targets if name.startswith("self.")]
-        right = self._visit_assignment(node, targets, field_targets)
+        right, inheritance_value = self._visit_assignment(node, targets, field_targets)
         if isinstance(node.target, ast.Attribute):
             self._invalidate_attribute_tuple_item_sources(node.target)
         self._record_local_constructor_fields(node, targets)
@@ -735,6 +741,7 @@ class SingleFileAssignmentMixin:
             node.target, right, callable_keys,
             container_kind, item_kind, item_fields)
         self._bind_mapping_value(node.target, mapping_value)
+        self._inheritance_assignment(node.target, inheritance_value, node.value)
 
     ## Collect names bound by one annotated assignment target.
     ## 收集带注解赋值目标绑定的名称。
@@ -843,6 +850,7 @@ class SingleFileAssignmentMixin:
         self._mapping_facts.escape(node.value)
         self.generic_visit(node)
         self._bind_mapping_value(node.target, None)
+        self._invalidate_inheritance_target(node.target)
 
     ## Invalidate mapping aliases when a binding or item is deleted.
     ## 删除名称或元素时使映射别名失效。
@@ -854,6 +862,8 @@ class SingleFileAssignmentMixin:
             self._mapping_facts.escape(target)
             self._bind_mapping_value(target, None)
         self.generic_visit(node)
+        for target in node.targets:
+            self._invalidate_inheritance_target(target)
 
     ## Do not reuse mapping identities across an unsupported walrus rebind.
     ## 海象运算符重新绑定后不复用映射身份。
@@ -861,5 +871,7 @@ class SingleFileAssignmentMixin:
     #  @param node NamedExpr AST node.
     #  @return Resolved analysis fact, source value, or None when evidence is insufficient.
     def visit_NamedExpr(self, node):
-        self.generic_visit(node)
+        source = self._value_source(node.value)
+        self.visit(node.value)
         self._bind_mapping_value(node.target, None)
+        self._bind_named_expression(node, source)

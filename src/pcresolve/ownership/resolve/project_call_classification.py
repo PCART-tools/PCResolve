@@ -9,10 +9,12 @@
 
 import ast
 
-from pcresolve.ownership.builtin_ownership import _BUILTIN_CONTAINER_METHODS, _is_builtin
+from pcresolve.ownership.builtin_ownership import (
+    _BUILTIN_CONTAINER_METHODS, _has_builtin_shape_method, _is_builtin,
+)
 from pcresolve.ownership.call_graph import ProjectCallGraph
 from pcresolve.ownership.classification import classify_confidence
-from pcresolve.ownership.ir import ClassificationResult, REASON_DIRECT_IMPORT
+from pcresolve.ownership.ir import ClassificationResult, REASON_DIRECT_IMPORT, REASON_FLOW_MERGE
 from pcresolve.ownership.ownership_contracts import _match_result_owner, _is_verified_result_owner
 from pcresolve.ownership.ownership_model import bounded_ownership_query
 from pcresolve.ownership.sources import (
@@ -173,6 +175,13 @@ class ProjectCallClassificationMixin:
             return self._record_with_classification(
                 call_detail, base, "unknown", module, tracer,
                 module_tracers)
+        lexical = self._classify_function_local_member(
+            call_detail, module, tracer, module_tracers)
+        if lexical is not None:
+            return lexical
+        if self._preserved_python_call_owner(call_detail, base):
+            return self._record_with_classification(
+                call_detail, base, "python", module, tracer, module_tracers)
         if call_detail.get("top") == "local":
             top_source = None
             if isinstance(base, str) or is_structured_source(base):
@@ -187,14 +196,67 @@ class ProjectCallClassificationMixin:
             return self._record_with_classification(
                 call_detail, base, "local", module, tracer,
                 module_tracers)
-        top_source = self._preserved_python_call_owner(call_detail, base)
-        if top_source is None:
-            top_source = self._base_top_source(
-                module, base, tracer, module_tracers)
-            top_source = self._apply_external_override_ambiguity(
-                call_detail, tracer, top_source)
+        top_source = self._base_top_source(module, base, tracer, module_tracers)
+        top_source = self._apply_external_override_ambiguity(call_detail, tracer, top_source)
         return self._record_with_classification(
             call_detail, base, top_source, module, tracer, module_tracers)
+
+    ## Classify a method using the exact function-local class definition.
+    ## 根据准确的函数局部类定义判定方法归属。
+    #
+    #  @param call_detail Collected call record and any inheritance evidence.
+    #  @param module Calling module.
+    #  @param tracer Single-file visitor facts.
+    #  @param module_tracers All project modules.
+    #  @return Classified call record, or None when the member is unproven.
+    def _classify_function_local_member(self, call_detail, module, tracer, module_tracers):
+        member = call_detail.get("function_local_member")
+        if member is None:
+            return None
+        paths, method = member
+        owners = []
+        for path in paths:
+            if path is None:
+                owners.append("unknown")
+                continue
+            if not path:
+                owners.append("local")
+                continue
+            if path == "python":
+                owners.append("python")
+                continue
+            parts = path.split(".")
+            if any(self.is_local(".".join(parts[:i])) for i in range(1, len(parts) + 1)):
+                if len(paths) == 1:
+                    return None
+                owners.append("unknown")
+                continue
+            if (len(parts) == 2 and parts[0] == "builtins"
+                    and _has_builtin_shape_method(parts[1], method)):
+                owners.append("python")
+            else:
+                owners.append(self._apply_external_override_ambiguity(
+                    call_detail, tracer, parts[0]))
+        top = owners[0] if len(set(owners)) == 1 else "unknown"
+        alternatives = sorted(set(owners) - {"local", "python", "unknown"})
+        classification = self.classify_source(
+            None, top, module, tracer, module_tracers, expand_origins=False)
+        reason = (REASON_FLOW_MERGE if top == "unknown" and len(paths) > 1 and alternatives
+                  else classification.reason)
+        confidence = (classify_confidence(reason, alternatives)
+                      if reason == REASON_FLOW_MERGE else classification.confidence)
+        record = dict(call_detail, top=top, reason=reason, confidence=confidence,
+                      alternatives=alternatives)
+        if top in ("local", "python"):
+            record["function_local_resolved_func"] = call_detail["func_name"]
+            record["chain"] = [top]
+        elif top != "unknown" and len(paths) == 1:
+            record["function_local_resolved_func"] = paths[0] + "." + method
+            record["chain"] = [*call_detail.get("chain", []), paths[0], top]
+        else:
+            record["function_local_resolved_func"] = call_detail["func_name"]
+            record["chain"] = alternatives if alternatives else [top]
+        return record
 
     ## Apply chained-call promotion and comprehension tuple boundaries.
     ## 应用链式调用提升，并处理推导式中的未知元组元素边界。
@@ -865,6 +927,8 @@ class ProjectCallClassificationMixin:
     #  @param _visited Set of already-visited first names (cycle detection).
     #  @return Resolved function path string.
     def _resolve_func_name(self, call_dict, module, tracer, _visited=None):
+        if call_dict.get("function_local_resolved_func"):
+            return call_dict["function_local_resolved_func"]
         func_name = call_dict.get("func_name", "")
         if not func_name:
             return func_name

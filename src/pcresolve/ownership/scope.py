@@ -46,6 +46,8 @@ class Binding:
     binding_kind: str = ""
     ## Private literal-mapping value for local callback identity only.
     mapping_value: object = None
+    ## Internal ownership alternatives for function-local inheritance.
+    inheritance_values: object = field(default=None, compare=False, repr=False)
 
 
 ## A lexical scope with parent lookup.

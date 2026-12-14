@@ -405,6 +405,14 @@ guaranteed precise resolution:
   otherwise the original receiver expression is preserved while
   `top_library` carries the ownership.
 - **Local / unknown**: stays as the original expression or `local`.
+- **Methods inherited by function-local classes**: a direct call through the
+  class name or a directly constructed instance can use the imported base's
+  path when the source shows a single base and the member is not shadowed.
+  For example, `client.get(...)` can resolve to `requests.Session.get` when
+  `client` is an instance of a function-local subclass of `requests.Session`.
+  The path follows the source import, including any library re-export.
+  Conflicting receiver bindings can return `unknown` with candidate libraries.
+  A visible write to the selected member can invalidate the inherited path.
 - **Zero-argument `super()` methods**: for a statically known direct single
   external base, the hint uses the base's import path and method name
   (e.g. `tensorflow.keras.layers.Layer.get_config`). Unsupported or ambiguous
