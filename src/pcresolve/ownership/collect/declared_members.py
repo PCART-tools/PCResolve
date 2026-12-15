@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from pcresolve.ownership.collect.local_class_facts import (
     BuiltinValue, ClassValue, DeclaredMember, ImportedBase, InheritedAttribute,
-    MemberNamespace, MemberRead, _LOOKUP_HOOKS, _literal_name, _may_be_patched,
+    MemberNamespace, MemberRead, ParentRead, _LOOKUP_HOOKS, _literal_name, _may_be_patched,
 )
 from pcresolve.ownership.ownership_contracts import _match_result_owner
 from pcresolve.ownership.scope import SCOPE_FUNCTION
@@ -70,6 +70,23 @@ class DeclaredMemberMixin:
                     break
         return DeclaredMember(key, targets[0].id, origin, typed)
 
+    ## Confirm a selection only when its annotation independently names the same import.
+    ## 只有类型注解独立指向同一导入来源时，才确认所选成员的归属。
+    #
+    #  @param values Possible selected members.
+    #  @param annotation Type identities captured in the annotation's lexical scope.
+    #  @return Refined identities or the original alternatives.
+    def _annotated_members(self, values, annotation):
+        if (len(values) != 1 or not isinstance(values[0], DeclaredMember)
+                or len(annotation) != 1 or not isinstance(annotation[0], ImportedBase)):
+            return values
+        member = values[0]
+        if (member.origin.path != annotation[0].path
+                or _may_be_patched(member.origin.path, "__new__",
+                                   self._inheritance_import_patches())):
+            return (replace(member, typed=False),)
+        return (replace(member, typed=True),)
+
     ## Distinguish a surviving declaration from an unshadowed inherited attribute.
     ## 区分仍然有效的成员声明和未被遮蔽的继承属性。
     #
@@ -91,7 +108,8 @@ class DeclaredMemberMixin:
             return member
         if name not in cls.members and len(cls.bases) == 1 and isinstance(
                 cls.bases[0], ImportedBase):
-            return InheritedAttribute(value, name)
+            return InheritedAttribute(
+                value, name, callable_origins=self._external_member_paths(cls, name))
         return None
 
     ## Select a literal key of a class namespace, excluding instance dictionaries.
@@ -184,10 +202,10 @@ class DeclaredMemberMixin:
                 return None
         return method
 
-    ## Validate a deferred selection at the point its enclosing function runs.
-    ## 在外围函数执行位置检查延迟选择所用的绑定。
+    ## Validate a captured parent or member when the enclosing function runs.
+    ## 在外围函数执行位置检查捕获的父类或成员绑定。
     #
-    #  @param read Original class attribute read.
+    #  @param read Parent binding or class attribute read.
     #  @param callee Closure summary being applied.
     #  @param scopes Active lexical scopes.
     #  @param bindings Binding lookup with actual parameters substituted.
@@ -201,6 +219,13 @@ class DeclaredMemberMixin:
                 caller.reads.append(read)
                 return
         expected = ClassValue(receiver.class_key, construction)
+        if isinstance(read, ParentRead):
+            if bindings(scope_id, name) != (expected,):
+                read.changed.add(None)
+            lineage = set(self._class_lineage(receiver.class_key))
+            read.changed.update(member for owner, member in self._inheritance_writes
+                                if owner in lineage)
+            return
         if (bindings(scope_id, name) != (expected,)
                 or self._member_was_changed(receiver, read.name)
                 or (read.accessor and not self._live_accessor(receiver, read.accessor))):
@@ -248,7 +273,12 @@ class DeclaredMemberMixin:
         if name and len(receivers) == 1 and isinstance(receivers[0], ClassValue):
             member = self._class_attribute_value(receivers[0], name, accessor)
             if isinstance(member, DeclaredMember):
-                self._inheritance_expressions[node] = (member,)
+                values = (member,)
+                if accessor:
+                    method = self._inheritance_classes[receivers[0].class_key].methods[accessor]
+                    if method.return_type:
+                        values = self._annotated_members(values, method.return_type)
+                self._inheritance_expressions[node] = values
 
     ## Keep a matching same-library declaration as an alternative for opaque calls.
     ## 对不透明调用，仅将同库的同名声明保留为候选。
@@ -275,7 +305,7 @@ class DeclaredMemberMixin:
     #  @return Candidate origins including a blocker for unproven results.
     def _member_origins(self, value, method):
         if isinstance(value, DeclaredMember):
-            shared = replace(value, lookup_index=-1, read=None)
+            shared = replace(value, typed=False, lookup_index=-1, read=None)
             origin = value.origin
         else:
             shared = InheritedAttribute(ClassValue(value.receiver.class_key), value.name)
@@ -287,7 +317,7 @@ class DeclaredMemberMixin:
                 for name in (None, method, "__class__", "__getattribute__"))
                 or _may_be_patched(origin.path, method, self._inheritance_import_patches())):
             return (None,)
-        if isinstance(value, DeclaredMember) and (not value.typed or value.lookup_index >= 0):
+        if isinstance(value, DeclaredMember) and not value.typed:
             return (origin, None)
         return (origin,)
 

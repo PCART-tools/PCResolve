@@ -405,14 +405,21 @@ guaranteed precise resolution:
   otherwise the original receiver expression is preserved while
   `top_library` carries the ownership.
 - **Local / unknown**: stays as the original expression or `local`.
-- **Methods inherited by function-local classes**: a direct call through the
-  class name or a directly constructed instance can use the imported base's
-  path when the source shows a single base and the member is not shadowed.
-  For example, `client.get(...)` can resolve to `requests.Session.get` when
-  `client` is an instance of a function-local subclass of `requests.Session`.
-  The path follows the source import, including any library re-export.
-  Conflicting receiver bindings can return `unknown` with candidate libraries.
-  A visible write to the selected member can invalidate the inherited path.
+- **Inherited methods** can use the imported ancestor's path through a chain
+  of single-base classes defined in the same file. For a function-local
+  subclass of `requests.Session`, the calls `client.get(url)`, `Child().get(url)`
+  and `fetch(url)` after `fetch = client.get` can resolve to `requests.Session.get`.
+  Each class uses the binding in scope when its base expression is evaluated.
+  A local override or a visible write can block that member's inherited path.
+  Replacing a method after selecting it leaves a saved bound method intact.
+  Conflicting receiver bindings can yield `unknown` with candidate libraries.
+- **Tuple and list elements** can have different owners. Unpacking a literal
+  uses each element's source in evaluation order. For an imported callable
+  with a verified tuple layout, a fixed index or unpacking position can supply
+  evidence independently of the Python tuple's owner. For example, both
+  elements of `matplotlib.pyplot.subplots()` have a Matplotlib owner. With
+  explicit arguments only the first position has a guaranteed owner in this
+  contract. A local module shadowing the import blocks the external evidence.
 - **Declared class members** use the import binding at the declaration.
   For `part: kit.Widget = kit.Widget()`, a read such as `Box.part`,
   `getattr(Box, "part")`, or `vars(Box)["part"]` can resolve a following
@@ -427,11 +434,16 @@ guaranteed precise resolution:
   library, since an instance attribute may hold an unrelated object.
   The literal alone cannot prove which object the external method returns.
   A matching declaration can supply `kit` in `alternatives` while the
-  returned object's primary owner remains `unknown`.
-- **Zero-argument `super()` methods**: for a statically known direct single
-  external base, the hint uses the base's import path and method name
-  (e.g. `tensorflow.keras.layers.Layer.get_config`). Unsupported or ambiguous
-  inheritance and explicit `super(...)` retain the original function name.
+  returned object's primary owner remains `unknown`. A type annotation on
+  the receiving assignment can confirm a selection when it resolves to the
+  same imported symbol as the declaration's constructor. A simple local
+  accessor's return annotation can provide the same evidence.
+- **Zero-argument `super()` methods** use the lexical base binding for both
+  the owner and the display path. A direct external base can produce a path
+  such as `tensorflow.keras.layers.Layer.get_config`. Through a local parent,
+  the owner can follow an imported ancestor while the display retains
+  `super().get_config`. A local implementation takes precedence. Unsupported
+  or ambiguous inheritance and explicit `super(...)` retain the original function name.
   This does not identify the method's internal defining class.
   Class decorators remain conservative, with a narrow exception for an
   import-backed `tensorflow.keras.utils.register_keras_serializable(...)`

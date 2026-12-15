@@ -8,6 +8,7 @@
 
 
 import ast
+import os
 
 from pcresolve.ownership.builtin_ownership import (
     _BUILTIN_CONTAINER_METHODS, _has_builtin_shape_method, _is_builtin,
@@ -226,7 +227,13 @@ class ProjectCallClassificationMixin:
                 owners.append("python")
                 continue
             parts = path.split(".")
-            if any(self.is_local(".".join(parts[:i])) for i in range(1, len(parts) + 1)):
+            # A dotted filename alone cannot provide an importable package hierarchy.
+            # 文件名中的点号不能证明存在对应的包层级。
+            limit = len(parts)
+            if path == module and "." in os.path.splitext(os.path.basename(
+                    call_detail.get("file_path", "")))[0]:
+                limit -= 1
+            if any(self.is_local(".".join(parts[:i])) for i in range(1, limit + 1)):
                 if len(paths) == 1:
                     return None
                 owners.append("unknown")
@@ -251,8 +258,11 @@ class ProjectCallClassificationMixin:
             record["function_local_resolved_func"] = call_detail["func_name"]
             record["chain"] = [top]
         elif top != "unknown" and len(paths) == 1:
-            record["function_local_resolved_func"] = paths[0] + "." + method
-            record["chain"] = [*call_detail.get("chain", []), paths[0], top]
+            record["function_local_resolved_func"] = (
+                call_detail["func_name"] if call_detail.get("indirect_super")
+                else paths[0] + "." + method)
+            if "super_base_path" not in call_detail:
+                record["chain"] = [*call_detail.get("chain", []), paths[0], top]
         else:
             record["function_local_resolved_func"] = call_detail["func_name"]
             record["chain"] = alternatives if alternatives else [top]

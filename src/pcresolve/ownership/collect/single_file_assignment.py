@@ -12,13 +12,15 @@
 #  timing, target positions, and container invalidation remain unchanged.
 
 import ast
+from dataclasses import replace
 
+from pcresolve.ownership.builtin_ownership import _is_builtin
 from pcresolve.ownership.ownership_contracts import (
     _has_result_owner_contract, _match_result_item_owner,
 )
 from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_MODULE
 from pcresolve.ownership.sources import (
-    CallResult, ContainerItem, DerivedResult, InstanceMethod, UnknownSource,
+    CallResult, ContainerItem, DerivedResult, InstanceMethod, TupleSource, UnknownSource,
     make_source_set, normalize_source,
 )
 
@@ -65,22 +67,45 @@ class SingleFileAssignmentMixin:
             self._pending_call_targets_by_node[
                 id(node.value)] = pending_targets
 
-        # Refine the RHS in layers; each step only applies when its evidence is exact.
-        right = self._assignment_right_source(node.value)
-        right = self._method_result_assignment_source(node.value, right)
-        right = self._conversion_assignment_source(node.value, right)
-        right = self._operator_assignment_source(node.value, right)
-        right = self._local_method_assignment_source(node.value, right)
-
-        # Visit after tracing the pre-assignment state, then publish the new bindings.
-        self.visit(node.value)
+        call_start = len(self.api_calls)
+        ref_start = len(self.symbol_refs)
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], (ast.Tuple, ast.List))
+                and isinstance(node.value, (ast.Tuple, ast.List))
+                and not any(isinstance(e, ast.Starred) for e in node.value.elts)):
+            # Later items may rebind names used by earlier ones.
+            # 后面的元素可能重新绑定先前元素使用的名称。
+            fields = []
+            self._visit_inheritance_literal(node.value, fields)
+            right = self._unpacked_literal_source(node.targets[0], node.value, fields)
+        else:
+            right = self._assignment_right_source(node.value)
+            right = self._method_result_assignment_source(node.value, right)
+            right = self._conversion_assignment_source(node.value, right)
+            right = self._operator_assignment_source(node.value, right)
+            right = self._local_method_assignment_source(node.value, right)
+            self.visit(node.value)
+        call_split = len(self.api_calls)
+        ref_split = len(self.symbol_refs)
         inheritance_value = self._inheritance_assignment_value(node.value)
         if declaration is not None:
             inheritance_value = (declaration,), ()
         for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
             self._visit_inheritance_target(target, node.value)
         if isinstance(node, ast.AnnAssign):
+            if declaration is None and inheritance_value[0] and isinstance(
+                    node.annotation, (ast.Name, ast.Attribute)):
+                annotation = self._inheritance_values(node.annotation)
+                values, elements = inheritance_value
+                inheritance_value = self._annotated_members(values, annotation), elements
             self.visit(node.annotation)
+        # Preserve the public target / annotation / value order after evaluating the RHS first.
+        # 先求右值，再恢复公开记录中目标、注解、右值的顺序。
+        if call_start < call_split < len(self.api_calls):
+            self._restore_call_order(call_start, call_split, call_split, call_split)
+        if ref_start < ref_split < len(self.symbol_refs):
+            refs = self.symbol_refs
+            refs[ref_start:] = refs[ref_split:] + refs[ref_start:ref_split]
         self._update_assigned_call_sources(target_names, imported_call)
         self._update_call_assignment_funcs(node.value, target_names)
         return right, inheritance_value
@@ -137,13 +162,7 @@ class SingleFileAssignmentMixin:
             return right
         normalized = normalize_source(right)
         if isinstance(normalized, CallResult):
-            return CallResult(
-                normalized.callee,
-                display_name=normalized.display_name,
-                call_lineno=normalized.call_lineno,
-                call_col_offset=normalized.call_col_offset,
-                result_source=conversion,
-            )
+            return replace(normalized, result_source=conversion)
         return conversion
 
     ## Preserve converged same-scope operator ownership evidence.
@@ -626,6 +645,57 @@ class SingleFileAssignmentMixin:
             container_item_kind=item_kind or "",
             container_item_fields=item_fields)
 
+    ## Keep the established shared source when no position adds distinct ownership evidence.
+    ## 各位置没有独立归属证据时，保留原有的共同来源表示。
+    #
+    #  @param target Unpacking pattern.
+    #  @param value Literal tuple or list.
+    #  @param fields Sources captured in evaluation order.
+    #  @return Shared name, local fallback, or positional sources.
+    def _unpacked_literal_source(self, target, value, fields):
+        if (len(target.elts) == len(fields)
+                and all(isinstance(t, ast.Name) for t in target.elts)):
+            literals = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict)
+            if all(isinstance(item, literals) for item in value.elts):
+                return None
+            # An attribute or index can carry its receiver's earlier call result.
+            # 属性或下标可能继承接收者先前的调用结果，不能将其折叠为被调名称。
+            if (fields and isinstance(fields[0], CallResult)
+                    and all(isinstance(item, ast.Call) for item in value.elts)):
+                callee = fields[0].callee
+                if isinstance(callee, str) and all(
+                        isinstance(item, CallResult) and item.callee == callee
+                        and item.tuple_fields is None
+                        and (item.result_source is None
+                             or (item.result_source == "python" and _is_builtin(callee)))
+                        for item in fields):
+                    return callee
+        return TupleSource(tuple(fields))
+
+    ## Assign known fields in order without giving the aggregate owner to its elements.
+    ## 按位置绑定已知字段，避免将整体归属传播给各元素。
+    #
+    #  @param target Tuple or list assignment target.
+    #  @param fields Ordered sources captured before updating target bindings.
+    #  @return None.
+    def _bind_ordered_items(self, target, fields):
+        star = next((i for i, t in enumerate(target.elts) if isinstance(t, ast.Starred)), None)
+        delta = len(fields) - len(target.elts)
+        aligned = delta == 0 if star is None else delta >= -1
+        for index, element in enumerate(target.elts):
+            if isinstance(element, ast.Starred):
+                if isinstance(element.value, ast.Name):
+                    self._bind_target_name(
+                        element.value.id, "python", element.value, container_kind="list")
+                continue
+            if not isinstance(element, ast.Name):
+                continue
+            offset = index + delta if star is not None and index > star else index
+            source = fields[offset] if aligned else UnknownSource("tuple arity mismatch")
+            source = source or UnknownSource("unresolved tuple element")
+            self._bind_target_name(element.id, source, element)
+            self._update_assigned_call_sources([element.id], source)
+
     ## Bind positional elements of one tuple/list assignment target.
     ## 将序列元素来源按位置绑定到解包目标。
     #
@@ -636,10 +706,18 @@ class SingleFileAssignmentMixin:
     #  @return Resolved analysis fact, source value, or None when evidence is insufficient.
     def _bind_unpacked_assignment_target(
             self, node, target, right, normalized):
+        if isinstance(normalized, TupleSource):
+            self._bind_ordered_items(target, normalized.items)
+            return
         unpacked_owner = None
         if isinstance(node.value, ast.Call):
             func_top, func_name = self._resolve_func_top(node.value.func)
             unpacked_owner = _match_result_item_owner(func_top, func_name)
+        items = normalized.tuple_fields if isinstance(normalized, CallResult) else None
+        if items:
+            fields = tuple(ContainerItem(normalized, i) for i in range(len(items.items)))
+            self._bind_ordered_items(target, fields)
+            return
         for index, element in enumerate(target.elts):
             if not isinstance(element, ast.Name):
                 continue

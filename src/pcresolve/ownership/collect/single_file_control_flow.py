@@ -1054,6 +1054,8 @@ class SingleFileControlFlowMixin:
     def _visit_comprehension(self, node):
         first = node.generators[0]
         start = len(self.api_calls)
+        ref_start = len(self.symbol_refs)
+        target_refs = []
         self.visit(first.iter)
         self._start_inheritance_path()
         deferred = isinstance(node, ast.GeneratorExp)
@@ -1071,13 +1073,17 @@ class SingleFileControlFlowMixin:
                 optional = True
             optional |= bool(gen.ifs)
             self.comprehension_targets.update(self._assignment_target_names(gen.target))
+            target_start = len(self.symbol_refs)
             self._target_to_source(gen.target, source)
+            target_refs.extend(self.symbol_refs[target_start:])
+            del self.symbol_refs[target_start:]
             if isinstance(gen.target, ast.Name):
                 self._bind_inheritance_iteration(gen.target, items)
             self.visit(gen.target)
             for condition in gen.ifs:
                 self.visit(condition)
         element = len(self.api_calls)
+        element_refs = len(self.symbol_refs)
         if isinstance(node, ast.DictComp):
             self.visit(node.key)
             self.visit(node.value)
@@ -1085,6 +1091,10 @@ class SingleFileControlFlowMixin:
             self.visit(node.elt)
         self.pop_scope()
         self._restore_call_order(start, element, element, element)
+        # The public view lists all target bindings before the element and generator expressions.
+        # 公开视图先列出所有目标绑定，再列出元素与生成器表达式中的符号。
+        refs = self.symbol_refs
+        refs[ref_start:] = target_refs + refs[element_refs:] + refs[ref_start:element_refs]
         if deferred:
             self._finish_inheritance_path(None)
         elif optional:

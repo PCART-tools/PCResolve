@@ -11,7 +11,7 @@ import ast
 from dataclasses import dataclass, replace
 
 from pcresolve.ownership.call_graph import ClassSummary, FunctionId, FunctionSummary
-from pcresolve.ownership.collect.local_class_facts import ImportedBase, MethodEffects
+from pcresolve.ownership.collect.local_class_facts import ClassValue, ImportedBase, MethodEffects
 from pcresolve.facts.program_facts import SourceSpan
 from pcresolve.facts.scope_facts import MAPPING_SCOPE, statement_scope_facts
 from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_FUNCTION, SCOPE_MODULE
@@ -650,10 +650,10 @@ class SingleFileDefinitionMixin:
     #  @param node The ClassDef AST node.
     #  @return None; class facts and its summary are registered with the analyzer.
     def visit_ClassDef(self, node):
-        super_base_path = self._super_base_import_path(node)
         scope = self.current_scope()
         supported = (scope.kind in (SCOPE_FUNCTION, SCOPE_MODULE)
                      and not (node.keywords or node.decorator_list) and len(node.bases) <= 1)
+        super_base_path = None if supported else self._super_base_import_path(node)
         origins = self._inheritance_values(node.bases[0]) if supported and node.bases else ()
         self.local.add(node.name)
         self._bind_target_name(node.name, "local", node)
@@ -667,7 +667,10 @@ class SingleFileDefinitionMixin:
         methods = [item.name for item in definitions]
         local_class = None
         imported = any(isinstance(base, ImportedBase) for base in origins)
-        if supported and (imported or (not node.bases and has_declaration)):
+        parent = (len(origins) == 1 and isinstance(origins[0], ClassValue)
+                  and origins[0].construction is None)
+        local_root = not node.bases and (definitions or has_declaration)
+        if supported and (imported or parent or local_root):
             local_class = self._register_inheritance_class(scope.bindings[node.name], origins)
             local_class.methods = {item.name: MethodEffects(item) for item in definitions}
         bases = []
@@ -698,6 +701,7 @@ class SingleFileDefinitionMixin:
             super_base_path,
             'tensorflow.keras.utils'
             if super_base_path and node.decorator_list else None,
+            supported and bool(node.bases),
         ))
         self.push_scope(SCOPE_CLASS, node.name)
         self.generic_visit(node)

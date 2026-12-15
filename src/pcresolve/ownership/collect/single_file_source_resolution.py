@@ -8,11 +8,15 @@
 
 
 import ast
+from dataclasses import replace
 
 from pcresolve.ownership.builtin_ownership import _BUILTIN_CONTAINER_METHODS
 from pcresolve.ownership.ownership_contracts import (
     _is_verified_result_owner, _match_result_owner,
-    _match_result_python_shape,
+    _match_result_python_shape, _result_tuple_fields,
+)
+from pcresolve.ownership.collect.local_class_facts import (
+    ImportedBase, _attribute_root, _may_be_patched,
 )
 from pcresolve.ownership.collect.single_file_assignment import _builtin_value_source
 from pcresolve.ownership.collect.single_file_builtins import _is_unshadowed_builtin_call
@@ -409,9 +413,68 @@ class SingleFileSourceResolutionMixin:
         if isinstance(call_key, str) and '.' not in display:
             display = ""
         result_source = self._regular_call_result_source(node, call_key)
+        fields = None
+        if result_source == "python" or (
+                result_source is None and isinstance(node.func, ast.Name)):
+            origins = self._inheritance_values(node.func)
+            if len(origins) == 1 and isinstance(origins[0], ImportedBase):
+                fields = self._imported_tuple_fields(node, origins[0])
+                if fields:
+                    result_source = "python"
         return CallResult(
             call_key, display_name=display, call_lineno=node.lineno,
-            call_col_offset=node.col_offset, result_source=result_source)
+            source_module=(self.module_name or "") if fields else "",
+            call_col_offset=node.col_offset, result_source=result_source, tuple_fields=fields)
+
+    ## Retain the imported producer and guard calls evaluated in a deferred body.
+    ## 保留元组生产者的完整导入路径，并记录延迟执行时需验证的导入绑定。
+    #
+    #  @param node Call with a proven import identity.
+    #  @param origin Imported callable in the current lexical environment.
+    #  @return Positional sources, or None without a usable contract.
+    def _imported_tuple_fields(self, node, origin):
+        fields = _result_tuple_fields(origin.path, not node.args and not node.keywords)
+        if not fields or _may_be_patched(
+                origin.path, "__call__", self._inheritance_import_patches()):
+            return None
+        if self._inheritance_bodies:
+            root = _attribute_root(node.func)
+            name = root.id if isinstance(root, ast.Name) else origin.name
+            binding, scope = self._inheritance_binding(name)
+            if not binding:
+                name = origin.name
+                binding, scope = self._inheritance_binding(name)
+            alias = None
+            if binding and scope is not self._inheritance_bodies[-1].scope:
+                if self._binding_key(binding) == origin.binding_key:
+                    self._inheritance_guard_scopes[id(scope)] = scope
+                    origin = replace(origin, guarded=True)
+                else:
+                    # A captured alias can outlive a rebinding of its original import.
+                    # 保存的别名在原始导入名重绑后仍可能有效。
+                    alias = scope, name, binding
+            writes = tuple(body.saved_writes for body in self._inheritance_bodies)
+            self._tuple_call_guards[node.lineno, node.col_offset] = origin, alias, writes
+        return fields
+
+    ## Reduce transient lexical guards to immutable invalidated source positions.
+    ## 将临时词法绑定校验结果收敛为不可变的失效调用位置。
+    #
+    #  @return None.
+    def _finish_tuple_calls(self):
+        invalid = set()
+        for position, (origin, alias, writes) in self._tuple_call_guards.items():
+            if alias:
+                scope, name, binding = alias
+                if scope.bindings.get(name) is not binding:
+                    invalid.add(position)
+            patches = [(owner, name) for group in writes for owner, name in group
+                       if isinstance(owner, str)]
+            if (not self._valid_inheritance_origin(origin, "__call__", patches)
+                    or _may_be_patched(origin.path, "__call__", patches)):
+                invalid.add(position)
+        self.invalid_tuple_calls = frozenset(invalid)
+        self._tuple_call_guards.clear()
 
     ## Determine the result-object source for an ordinary resolved call.
     ## 确定普通已解析调用的结果对象来源。
@@ -490,6 +553,11 @@ class SingleFileSourceResolutionMixin:
                 return item_owner
         container_name = self.trace_source(node.value)
         key_index = self._get_slice(node.slice)
+        if isinstance(container_name, CallResult) and container_name.tuple_fields:
+            fields = container_name.tuple_fields.items
+            if isinstance(key_index, int) and -len(fields) <= key_index < len(fields):
+                return ContainerItem(container_name, key_index % len(fields))
+            return UnknownSource("unresolved tuple index")
         if container_name is not None and key_index is not None:
             lookup_name = (node.value.id if isinstance(node.value, ast.Name)
                            else container_name)

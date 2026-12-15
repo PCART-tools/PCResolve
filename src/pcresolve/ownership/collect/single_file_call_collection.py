@@ -25,6 +25,7 @@ from pcresolve.facts.program_facts import SourceSpan
 from pcresolve.ownership.scope import (
     SCOPE_CLASS, SCOPE_COMPREHENSION, SCOPE_FUNCTION, SCOPE_MODULE,
 )
+from pcresolve.ownership.collect.local_class_facts import ClassValue, ImportedBase
 from pcresolve.ownership.collect.single_file_assignment import _builtin_value_source
 from pcresolve.ownership.collect.single_file_builtins import _is_unshadowed_builtin_call
 from pcresolve.ownership.collect.single_file_source_resolution import (
@@ -61,7 +62,8 @@ class SingleFileCallCollectionMixin:
         self._snapshot_call_assignment(func_name, location)
         # Chained call records precede the visit that binds their inner receiver.
         # 链式调用记录早于其内部接收者的求值，待接收者访问后补充证据。
-        if self._inheritance_classes and isinstance(node.func, ast.Attribute):
+        tracked = self._inheritance_classes and isinstance(node.func, (ast.Attribute, ast.Name))
+        if tracked or "function_local_member" in location:
             location["_pending_receiver"] = node
         # Classify known Python-owned calls before deferred structured sources.
         # 先处理已知属于 Python 的调用，再处理需要延后解析的结构化来源。
@@ -308,13 +310,36 @@ class SingleFileCallCollectionMixin:
                 or not isinstance(receiver.func, ast.Name)
                 or receiver.func.id != "super"
                 or receiver.args or receiver.keywords
-                or not _is_unshadowed_builtin_call(self, receiver)
                 or scope.kind != SCOPE_FUNCTION
                 or scope.parent is None
                 or scope.parent.kind != SCOPE_CLASS
                 or not self._super_base_path_stack):
             return
-        base_path, decorator_module = self._super_base_path_stack[-1]
+        base_path, decorator_module, lexical = self._super_base_path_stack[-1]
+        if self._native_callable_name(receiver.func) != "super":
+            location["function_local_member"] = (None,), base.method
+            location["_inheritance_receiver_values"] = ()
+            return
+        if lexical:
+            key = self._inheritance_class_key(scope.parent)
+            cls = self._inheritance_classes.get(key)
+            if cls is None:
+                origins = (None,)
+            elif cls.parent_key is not None:
+                parent = ClassValue(cls.parent_key)
+                origins = self._inheritance_member(parent, base.method)
+                if origins and all(isinstance(origin, ImportedBase) for origin in origins):
+                    origins = self._external_member_paths(cls, base.method)
+                location["_super_parent"] = parent
+                location["indirect_super"] = True
+                caller = cls.methods.get(scope.name)
+                if caller is not None and caller.descriptor in ("instance", "classmethod"):
+                    caller.calls.add((cls.parent_key, base.method))
+            else:
+                origins = self._external_member_paths(cls, base.method)
+            location["function_local_member"] = origins, base.method
+            location["_inheritance_receiver_values"] = ()
+            return
         location["super_base_path"] = base_path
         location["super_decorator_module"] = decorator_module
 

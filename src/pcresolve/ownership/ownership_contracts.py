@@ -11,7 +11,19 @@
 
 
 
-from pcresolve.ownership.sources import PythonShape
+from dataclasses import dataclass
+
+from pcresolve.ownership.sources import PythonShape, TupleSource, UnknownSource
+
+
+## Positional evidence for tuple elements produced by an imported callable.
+## 导入调用返回的元组中，各位置与生产调用同属一个库的证据。
+@dataclass(frozen=True)
+class TupleLayout:
+    path: str
+    size: int
+    same_owner: tuple
+    default_only: tuple = ()
 
 # 1.0.5 P1: known conversion targets.  Method calls (to_numpy())
 # change the result type; bare attribute reads (values) also
@@ -74,10 +86,11 @@ _RESULT_OWNER_CONTRACTS = {
         "matplotlib", "public-api:matplotlib.pyplot.gcf"),
     ("matplotlib", "subplot"): (
         "matplotlib", "public-api:matplotlib.pyplot.subplot"),
-    # subplots() returns a Python tuple.  Its second unpacked item may be a
-    # Matplotlib Axes or a NumPy array, so no uniform item owner is claimed.
+    # The figure is stable. The axes can be an array for non-default arguments.
+    # https://matplotlib.org/stable/api/_as_gen/matplotlib.pyplot.subplots.html
     ("matplotlib", "subplots"): (
-        "python", "public-api:matplotlib.pyplot.subplots"),
+        "python", TupleLayout("matplotlib.pyplot.subplots", size=2,
+                              same_owner=(0,), default_only=(1,))),
     ("matplotlib", "add_subplot"): (
         "matplotlib", "public-api:matplotlib.figure.Figure.add_subplot"),
     ("skimage", "downscale_local_mean"): (
@@ -247,6 +260,26 @@ def _match_result_python_shape(top, func_name):
 #  @return True if a result contract names that owner.
 def _is_verified_result_owner(owner):
     return owner in _VERIFIED_RESULT_OWNERS
+
+
+## Build ordered field sources only for a verified, fully qualified callable.
+## 仅为已验证的完整导入路径建立有序的元素来源。
+#
+#  @param path Import path of the callable at evaluation time.
+#  @param defaults Whether the call omits all arguments.
+#  @return TupleSource with unknowns at unsupported positions, or None.
+def _result_tuple_fields(path, defaults):
+    owner = path.partition(".")[0]
+    contract = _RESULT_OWNER_CONTRACTS.get((owner, path.rpartition(".")[2]))
+    if not contract or not isinstance(contract[1], TupleLayout):
+        return None
+    layout = contract[1]
+    if path != layout.path:
+        return None
+    positions = layout.same_owner + (layout.default_only if defaults else ())
+    return TupleSource(tuple(
+        path if i in positions else UnknownSource("argument-dependent element")
+        for i in range(layout.size)))
 
 
 ## Match the uniform owner of indexed or unpacked call-result items.

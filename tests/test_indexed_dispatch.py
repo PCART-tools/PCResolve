@@ -186,3 +186,50 @@ def test_unrelated_callers_do_not_exhaust_a_valid_owner_proof(tmp_path, monkeypa
 
     monkeypatch.setattr(analyzer, '_target_call_edges', exhaustive)
     assert analyzer._origin_candidates('main', source, tracers) == ['unknown']
+
+
+def test_same_named_methods_in_other_modules_do_not_multiply_exact_checks(tmp_path, monkeypatch):
+    for index in range(16):
+        (tmp_path / f"mod{index}.py").write_text(
+            "class Device:\n    @classmethod\n    def open(cls): return cls()\n"
+            "active = Device.open()\n", encoding="utf-8")
+    analyzer = ProjectAnalyzer(str(tmp_path))
+    analyzer.analyze()
+    tracers = analyzer._ownership_run.program.module_tracers
+    original = analyzer._edge_targets_local_function
+    checked = []
+
+    def record(*args, **kwargs):
+        checked.append((args[1], args[2]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(analyzer, "_edge_targets_local_function", record)
+    for module, graph in analyzer.project_cg.modules.items():
+        edge = next(e for e in graph.edges if e.callee_name == "Device.open")
+        targets = analyzer._local_edge_targets(edge, module, tracers)
+        assert [(t.module, t.qualname) for t in targets] == [(module, "Device.open")]
+    assert len(checked) == 16
+
+
+def test_method_index_preserves_shadowed_receivers_and_inheritance(tmp_path):
+    (tmp_path / "other.py").write_text(
+        "class Service:\n    def load(self): pass\n", encoding="utf-8")
+    (tmp_path / "main.py").write_text(
+        "class Service:\n    def load(self): pass\n"
+        "class Child(Service): pass\n"
+        "local = Child()\nService.load(local)\nChild.load(local)\n", encoding="utf-8")
+    analyzer = ProjectAnalyzer(str(tmp_path))
+    analyzer.analyze()
+    tracers = analyzer._ownership_run.program.module_tracers
+    for edge in analyzer.project_cg.modules["main"].edges:
+        if not edge.callee_name.endswith(".load"):
+            continue
+        expected = []
+        for inherited in (False, True):
+            expected = [d.payload.id for d in analyzer._get_definition_index().records_for()
+                        if analyzer._edge_targets_local_function(
+                            edge, "main", d.module, d.qualname, tracers["main"], tracers,
+                            allow_inherited_dispatch=inherited)]
+            if expected:
+                break
+        assert analyzer._local_edge_targets(edge, "main", tracers) == expected

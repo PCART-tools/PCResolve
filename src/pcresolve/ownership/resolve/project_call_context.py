@@ -286,6 +286,31 @@ class ProjectCallContextMixin(TargetMetadataMixin):
             ordinals.update(self._get_callable_reverse_lookup().get((module, scope_name), ()))
         return tuple(edges[ordinal] for ordinal in sorted(ordinals))
 
+    ## Narrow a repeated method name only when every candidate has the same class name.
+    ## 仅在同名候选均为同一类名下的方法时，按接收者所在模块缩小候选范围。
+    #
+    #  @param edge Call to resolve.
+    #  @param module Calling module.
+    #  @param tracers Module analyzers.
+    #  @return Exact definition to verify, or None to use the full candidate search.
+    def _indexed_receiver_method(self, edge, module, tracers):
+        callee = edge.callee
+        if (not isinstance(callee, InstanceMethod) or not isinstance(callee.receiver, str)
+                or not self._unbound_local_marker(module, edge.receiver_source, tracers)):
+            return None
+        index = self._get_ownership_definition_index()
+        methods = index.methods.get((callee.receiver, callee.method))
+        if not methods or module not in methods or len(methods) < 2:
+            return None
+        # Plain functions, other classes, callbacks and shadowed spellings need full dispatch.
+        # 普通函数、异名类、回调与存在遮蔽的名称仍需完整分派。
+        names = self._edge_callable_names(edge)
+        names.add("__call__")
+        if (callee.method == "__call__" or callee.method not in names
+                or sum(len(index.target_names.get(name, ())) for name in names) != len(methods)):
+            return None
+        return index.definitions.records[methods[module]]
+
     ## Find all project-local functions reached by one call edge.
     ## 查找一条调用边可达的所有项目内函数。
     #
@@ -301,6 +326,10 @@ class ProjectCallContextMixin(TargetMetadataMixin):
             return list(edge.mapping_targets)
         targets = []
         caller_tracer = tracers.get(caller_module)
+        exact = self._indexed_receiver_method(edge, caller_module, tracers)
+        if exact is not None and self._edge_targets_local_function(
+                edge, caller_module, exact.module, exact.qualname, caller_tracer, tracers):
+            return [exact.payload.id]
         candidates = self._edge_target_candidates(edge, caller_module)
         for candidate in candidates:
             if self._edge_targets_local_function(
@@ -898,6 +927,10 @@ class ProjectCallContextMixin(TargetMetadataMixin):
             parent=None, _seen=None):
         if not isinstance(source, CallResult) or not isinstance(index, int):
             return None
+        if source.tuple_fields:
+            _, _, owner = self._resolve_container_item_source(
+                caller_module, source, index, tracers, _seen)
+            return [owner]
         context = self._bounded_call_context(
             caller_module, source.call_lineno, source.call_col_offset,
             tracers, parent=parent)
@@ -1303,7 +1336,6 @@ class ProjectCallContextMixin(TargetMetadataMixin):
                 pack_source.scope.rsplit(".", 1)[-1])
         if summary is None or pack_source.name not in summary.params:
             return []
-        param_index = summary.params.index(pack_source.name)
         found = []
         seen = set()
         for caller_module, edge in self._target_call_edges(module, pack_source.scope):

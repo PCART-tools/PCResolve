@@ -173,6 +173,8 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self._finite_name_guards = []
         self._finite_namespace_stability = {}
         self._module_tree = None
+        self._tuple_call_guards = {}
+        self.invalid_tuple_calls = frozenset()
         self._init_local_inheritance()
 
     ## Visit with mapping joins disabled for loop/exception-assigned names.
@@ -216,6 +218,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
     def visit_Module(self, node):
         self._module_tree = node
         self.generic_visit(node)
+        self._finish_tuple_calls()
         self._finish_inheritance()
         for edge, value in self._mapping_edges:
             edge.mapping_targets, edge.mapping_targets_complete = value.targets()
