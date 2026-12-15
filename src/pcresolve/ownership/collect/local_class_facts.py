@@ -13,6 +13,19 @@ _LOOKUP_HOOKS = {"__bases__", "__getattribute__", "__getattr__"}
 _CONSTRUCTION_HOOKS = {"__new__", "__init__", "__setattr__", *_LOOKUP_HOOKS}
 
 
+## A lexical import root and the paths observed when its enclosing body runs.
+## 导入的词法根名称及其所在函数执行时观察到的路径。
+@dataclass(eq=False)
+class ImportRead:
+    scope_id: int
+    name: str
+    root: str
+    suffix: str = ""
+    patches: frozenset = frozenset()
+    saved_before_patch: bool = False
+    observed: list = field(default_factory=list)
+
+
 ## The imported path and lexical binding from which it came.
 ## 导入路径及其来源词法绑定。
 @dataclass(frozen=True)
@@ -23,6 +36,7 @@ class ImportedBase:
     binding_key: int
     guarded: bool = False
     parent_reads: tuple = ()
+    read: ImportRead = field(default=None, compare=False)
 
 
 ## A class, its construction site, or the implicit receiver in a method body.
@@ -120,6 +134,18 @@ class _Body:
     rebinds: set = field(default_factory=set)
     captures: set = field(default_factory=set)
     reads: list = field(default_factory=list)
+    forwarded: set = field(default_factory=set)
+
+    ## Forward each distinct import observation once across repeated wrapper calls.
+    ## 在重复的包装函数调用中只转发一次相同的导入读取。
+    #
+    #  @param read Root and patch context at the inner invocation.
+    #  @return None.
+    def forward_import(self, read):
+        key = id(read.observed), read.scope_id, read.name, read.suffix, read.patches
+        if key not in self.forwarded:
+            self.forwarded.add(key)
+            self.reads.append(read)
 
 
 ## Receiver writes, method calls and return evidence from a local method body.
@@ -667,7 +693,10 @@ class LocalInheritanceMixin:
     #  @param value Visited RHS expression.
     #  @return Direct values and captured positional elements, if present.
     def _inheritance_assignment_value(self, value):
-        return self._inheritance_values(value), self._inheritance_elements.get(value, ())
+        values = self._inheritance_values(value)
+        if len(values) == 1 and isinstance(values[0], ImportedBase):
+            values = (self._defer_import(value, values[0]),)
+        return values, self._inheritance_elements.get(value, ())
 
     ## Bind a visited assignment target to the captured RHS identity.
     ## 将已访问的赋值目标关联到已捕获的右值身份。
@@ -680,6 +709,8 @@ class LocalInheritanceMixin:
         values, elements = rhs
         if isinstance(target, ast.Name):
             self._set_inheritance_values(target.id, values)
+            if len(values) == 1:
+                self._remember_import_alias(target, values[0])
             if (len(values) == 1 and isinstance(values[0], DeclaredMember)
                     and self.current_scope().kind != SCOPE_CLASS):
                 position = (target.lineno, target.col_offset, target.id)
@@ -868,7 +899,7 @@ class LocalInheritanceMixin:
             keywords.append(self._inheritance_values(keyword.value))
         if self._inheritance_classes:
             self._capture_member_expression(node, native, receivers, arguments)
-        if native in ("super", "getattr", "vars"):
+        if native in ("super", "getattr", "vars", "isinstance", "issubclass"):
             return
         if mutation:
             target, member = mutation
@@ -915,9 +946,15 @@ class LocalInheritanceMixin:
             changed = parent is not None and self._member_was_changed(parent, method)
             for value in original:
                 if isinstance(value, ImportedBase):
-                    valid = (self._valid_inheritance_origin(value, method, patches)
-                             and not _may_be_patched(value.path, method, patches))
-                    value = replace(value, guarded=False) if valid else None
+                    if value.read:
+                        # Once observed, each live base is checked against its own patches.
+                        if not value.read.observed and _may_be_patched(value.path, method, patches):
+                            value = None
+                    elif (self._valid_inheritance_origin(value, method, patches)
+                          and not _may_be_patched(value.path, method, patches)):
+                        value = replace(value, guarded=False)
+                    else:
+                        value = None
                 origins.append(None if changed else value)
         for receiver in record["_inheritance_receiver_values"]:
             if isinstance(receiver, MethodReference):
@@ -941,7 +978,7 @@ class LocalInheritanceMixin:
                     values = (receiver,) if values == (expected,) else ()
             for value in values or (None,):
                 for origin in self._inheritance_member(value, method):
-                    if isinstance(origin, ImportedBase) and origin.guarded:
+                    if isinstance(origin, ImportedBase) and origin.guarded and not origin.read:
                         scope = self._inheritance_guard_scopes[origin.scope_id]
                         if scope.kind == SCOPE_FUNCTION:
                             candidates = bindings(origin.scope_id, origin.name)
@@ -985,6 +1022,9 @@ class LocalInheritanceMixin:
             return self._inheritance_binding_values(name, scope.receiver_binding(name), scope)
 
         for index in callee.reads:
+            if isinstance(index, ImportRead):
+                self._observe_import(index, bindings)
+                continue
             if isinstance(index, (MemberRead, ParentRead)):
                 self._check_member_read(index, callee, scopes, bindings)
                 continue
@@ -1199,6 +1239,8 @@ class LocalInheritanceMixin:
         if any(not read.changed.isdisjoint({None, method} | _LOOKUP_HOOKS)
                for read in origin.parent_reads):
             return False
+        if origin.read and origin.read.observed:
+            return True
         if not origin.guarded:
             return True
         scope = self._inheritance_guard_scopes.get(origin.scope_id)
@@ -1240,7 +1282,10 @@ class LocalInheritanceMixin:
                     invalid = True
                     paths.append(None)
                     continue
-                paths.append(origin.path)
+                if origin.read and origin.read.observed:
+                    paths.extend(self._observed_paths(origin, method))
+                else:
+                    paths.append(origin.path)
             if (not invalid or any(path is not None for path in paths)
                     or "super_base_path" in record
                     or any(isinstance(v, ImportedBase) and v.parent_reads for v in origins)):

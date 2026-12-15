@@ -8,7 +8,6 @@
 
 
 import ast
-from dataclasses import replace
 
 from pcresolve.ownership.builtin_ownership import _BUILTIN_CONTAINER_METHODS
 from pcresolve.ownership.ownership_contracts import (
@@ -16,7 +15,7 @@ from pcresolve.ownership.ownership_contracts import (
     _match_result_python_shape, _result_tuple_fields,
 )
 from pcresolve.ownership.collect.local_class_facts import (
-    ImportedBase, _attribute_root, _may_be_patched,
+    ImportedBase, _may_be_patched,
 )
 from pcresolve.ownership.collect.single_file_assignment import _builtin_value_source
 from pcresolve.ownership.collect.single_file_builtins import _is_unshadowed_builtin_call
@@ -438,43 +437,9 @@ class SingleFileSourceResolutionMixin:
                 origin.path, "__call__", self._inheritance_import_patches()):
             return None
         if self._inheritance_bodies:
-            root = _attribute_root(node.func)
-            name = root.id if isinstance(root, ast.Name) else origin.name
-            binding, scope = self._inheritance_binding(name)
-            if not binding:
-                name = origin.name
-                binding, scope = self._inheritance_binding(name)
-            alias = None
-            if binding and scope is not self._inheritance_bodies[-1].scope:
-                if self._binding_key(binding) == origin.binding_key:
-                    self._inheritance_guard_scopes[id(scope)] = scope
-                    origin = replace(origin, guarded=True)
-                else:
-                    # A captured alias can outlive a rebinding of its original import.
-                    # 保存的别名在原始导入名重绑后仍可能有效。
-                    alias = scope, name, binding
             writes = tuple(body.saved_writes for body in self._inheritance_bodies)
-            self._tuple_call_guards[node.lineno, node.col_offset] = origin, alias, writes
+            self._tuple_call_guards[node.lineno, node.col_offset] = origin, writes
         return fields
-
-    ## Reduce transient lexical guards to immutable invalidated source positions.
-    ## 将临时词法绑定校验结果收敛为不可变的失效调用位置。
-    #
-    #  @return None.
-    def _finish_tuple_calls(self):
-        invalid = set()
-        for position, (origin, alias, writes) in self._tuple_call_guards.items():
-            if alias:
-                scope, name, binding = alias
-                if scope.bindings.get(name) is not binding:
-                    invalid.add(position)
-            patches = [(owner, name) for group in writes for owner, name in group
-                       if isinstance(owner, str)]
-            if (not self._valid_inheritance_origin(origin, "__call__", patches)
-                    or _may_be_patched(origin.path, "__call__", patches)):
-                invalid.add(position)
-        self.invalid_tuple_calls = frozenset(invalid)
-        self._tuple_call_guards.clear()
 
     ## Determine the result-object source for an ordinary resolved call.
     ## 确定普通已解析调用的结果对象来源。

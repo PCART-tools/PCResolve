@@ -405,6 +405,17 @@ guaranteed precise resolution:
   otherwise the original receiver expression is preserved while
   `top_library` carries the ownership.
 - **Local / unknown**: stays as the original expression or `local`.
+- **Captured imports** use the binding visible at each directly observed
+  invocation of a local function. For example, if `run()` calls `api.open()`,
+  assigning a different module to `api` after the only call to `run()` leaves
+  that call's owner and path intact. Calling `run()` on both sides of the
+  assignment can give the same source location two different owners.
+  In that case `top_library` is `unknown`, `alternatives` lists the proven
+  libraries, and `resolved_func` keeps the original expression. Different
+  paths in one library can retain that owner without choosing a path.
+  A tuple layout applies only to the imported producer that established it.
+  This analysis covers visible local calls and does not enumerate runtime
+  invocations through external callbacks.
 - **Inherited methods** can use the imported ancestor's path through a chain
   of single-base classes defined in the same file. For a function-local
   subclass of `requests.Session`, the calls `client.get(url)`, `Child().get(url)`

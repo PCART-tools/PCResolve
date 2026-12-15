@@ -1,0 +1,347 @@
+import ast
+from textwrap import dedent
+
+import pytest
+
+from pcresolve import analyze_project
+from pcresolve.ownership import ownership_contracts as contracts
+
+
+def _analyze(tmp_path, body, timeline):
+    source = dedent(body) + "\n" + timeline + "\n"
+    (tmp_path / "example.py").write_text(source, encoding="utf-8")
+    result = analyze_project(str(tmp_path))
+    calls = {call.func_name: call for call in result.all_api_calls}
+    refs = {ref.symbol: ref for ref in result.all_symbol_provenance}
+    return calls, refs
+
+
+def _check(call, owner, path):
+    assert (call.top_library, call.resolved_func) == (owner, path)
+    assert call.resolved_chain == [call.func_name, path, owner]
+
+
+@pytest.mark.parametrize("timeline, owner", [
+    ("invoke(); api = alternate", "alpha"),
+    ("api = alternate; invoke()", "beta"),
+    ("api = alternate; invoke(); api = saved", "beta"),
+    ("invoke(); api = saved; invoke()", "alpha"),
+])
+def test_direct_and_derived_calls_share_one_binding(tmp_path, timeline, owner):
+    calls, refs = _analyze(tmp_path, """
+        import alpha.service as api
+        import beta.service as alternate
+        saved = api
+        def invoke():
+            obj = api.create()
+            obj.start()
+            send = api.send
+            send()
+    """, timeline)
+    prefix = owner + ".service."
+    for name, suffix in (("api.create", "create"), ("obj.start", "create.start"),
+                         ("send", "send")):
+        _check(calls[name], owner, prefix + suffix)
+    for name in ("obj", "send"):
+        assert refs[name].top_library == owner
+        assert refs[name].chain[-1].split(".")[0] == owner
+
+
+@pytest.mark.parametrize("timeline", [
+    "invoke(); api = other; invoke()",
+    "api = other; invoke(); api = saved; invoke()",
+    "if flag: api = other\ninvoke()",
+])
+def test_conflicting_captures_merge_without_a_stale_path(tmp_path, timeline):
+    calls, refs = _analyze(tmp_path, """
+        import alpha as api
+        import beta as other
+        saved = api
+        def work():
+            product = api.create()
+            product.start()
+        def invoke():
+            work()
+    """, timeline)
+    for name in ("api.create", "product.start"):
+        _check(calls[name], "unknown", name)
+        assert calls[name].alternatives == ["alpha", "beta"]
+    assert refs["product"].top_library == "unknown"
+    assert refs["product"].alternatives == ["alpha", "beta"]
+
+
+@pytest.mark.parametrize("timeline, owner", [
+    ("run(); Base = Other", "alpha"),
+    ("Base = Other; run()", "beta"),
+    ("run(); Base = Other; run()", "unknown"),
+])
+def test_class_creation_uses_the_live_base(tmp_path, timeline, owner):
+    calls, refs = _analyze(tmp_path, """
+        from alpha import Root as Base
+        from beta import Node as Other
+        def run():
+            class Child(Base):
+                def ping(self):
+                    super().ping()
+            obj = Child()
+            obj.go()
+            fn = obj.run
+            fn()
+    """, timeline)
+    for name, method in (("super().ping", "ping"), ("obj.go", "go"), ("fn", "run")):
+        path = {"alpha": "alpha.Root.", "beta": "beta.Node."}.get(owner)
+        _check(calls[name], owner, path + method if path else name)
+        if not path:
+            assert calls[name].alternatives == ["alpha", "beta"]
+    assert refs["fn"].top_library == owner
+
+
+@pytest.mark.parametrize("timeline, factory, element", [
+    ("run(); alias = other", "vendor", "vendor"),
+    ("alias = other; run()", "other", "unknown"),
+    ("run(); alias = other; run()", "unknown", "unknown"),
+    ("run(); alias.split = replacement", "vendor", "vendor"),
+    ("alias.split = replacement; run()", "unknown", "unknown"),
+    ("api = other; run()", "vendor", "vendor"),
+])
+def test_tuple_layout_belongs_to_the_invoked_path(tmp_path, monkeypatch, timeline, factory,
+                                                 element):
+    layout = contracts.TupleLayout("vendor.service.split", size=2, same_owner=(0, 1))
+    monkeypatch.setitem(contracts._RESULT_OWNER_CONTRACTS, ("vendor", "split"), ("python", layout))
+    calls, refs = _analyze(tmp_path, """
+        import vendor.service as api
+        import other
+        alias = api
+        def run():
+            left, right = alias.split()
+            item = alias.split()[-1]
+            left.open()
+            item.close()
+    """, timeline)
+    path = {"vendor": "vendor.service.split", "other": "other.split"}.get(factory)
+    _check(calls["alias.split"], factory, path or "alias.split")
+    for name in ("left.open", "item.close"):
+        expected = path + "." + name.split(".")[1] if element == "vendor" else name
+        _check(calls[name], element, expected)
+    for name in ("left", "right", "item"):
+        assert refs[name].top_library == element
+
+
+def test_enclosing_scope_and_different_members_of_one_library(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        def outer():
+            from supplier import fetch as task
+            def run():
+                task()
+            run()
+            from supplier import put as task
+            run()
+    """, "outer()")
+    _check(calls["task"], "supplier", "task")
+
+
+def test_unproven_rebind_keeps_only_proven_alternatives(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        from supplier import fetch as task
+        def run():
+            task()
+    """, "run(); task = dynamic(); run()")
+    _check(calls["task"], "unknown", "task")
+    assert calls["task"].alternatives == ["supplier"]
+
+
+@pytest.mark.parametrize("timeline, owner", [
+    ("run(); task = second", "alpha"),
+    ("task = second; run()", "beta"),
+    ("run(); task = second; run()", "unknown"),
+])
+def test_direct_import_result_and_inline_chain(tmp_path, timeline, owner):
+    calls, refs = _analyze(tmp_path, """
+        from alpha import create as task
+        from beta import build as second
+        def run():
+            value = task()
+            value.open()
+            task().open()
+    """, timeline)
+    prefix = {"alpha": "alpha.create", "beta": "beta.build"}.get(owner)
+    _check(calls["task"], owner, prefix or "task")
+    for name in ("value.open", "task().open"):
+        _check(calls[name], owner, prefix + ".open" if prefix else name)
+    assert refs["value"].top_library == owner
+
+
+def test_module_alias_snapshots_a_callable_before_a_patch(tmp_path):
+    calls, refs = _analyze(tmp_path, """
+        import alpha as api
+        import beta
+        saved = api.send
+        def run():
+            saved()
+            api.send()
+    """, "api.send = replacement; run(); api = beta")
+    _check(calls["saved"], "alpha", "alpha.send")
+    _check(calls["api.send"], "unknown", "api.send")
+    assert refs["saved"].top_library == "alpha"
+
+
+def test_patch_within_body_only_invalidates_later_reads(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        import alpha as api
+        def run():
+            saved = api.send
+            api.send = replacement
+            saved()
+            api.send()
+    """, "run()")
+    _check(calls["saved"], "alpha", "alpha.send")
+    _check(calls["api.send"], "unknown", "api.send")
+
+
+def test_rebound_project_module_cannot_reuse_an_external_owner(tmp_path):
+    (tmp_path / "projectlib.py").write_text("def start(): pass\n", encoding="utf-8")
+    calls, _ = _analyze(tmp_path, """
+        import external as api
+        import projectlib
+        def run():
+            api.start()
+    """, "api = projectlib; run()")
+    assert calls["api.start"].top_library in {"unknown", "local"}
+    assert "external" not in calls["api.start"].resolved_func
+
+
+def test_captured_import_in_an_outer_alias_is_forwarded(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        import alpha as api
+        import beta
+        def outer():
+            copy = api
+            def inner():
+                copy.start()
+            inner()
+    """, "api = beta; outer()")
+    _check(calls["copy.start"], "beta", "beta.start")
+
+
+@pytest.mark.parametrize("timeline, owner", [
+    ("run(); api = other", "python"),
+    ("api = other; run()", "unknown"),
+    ("run(); api = other; run()", "unknown"),
+])
+def test_aggregate_result_is_guarded_with_its_elements(tmp_path, timeline, owner):
+    calls, refs = _analyze(tmp_path, """
+        import matplotlib.pyplot as api
+        import other
+        def run():
+            pair = api.subplots()
+            pair.count(None)
+            api.subplots().count(None)
+    """, timeline)
+    for name in ("pair.count", "api.subplots().count"):
+        assert calls[name].top_library == owner
+        assert "other" not in calls[name].resolved_func
+    assert refs["pair"].top_library == owner
+
+
+def test_rebound_local_producer_cannot_introduce_a_variable_owner(tmp_path):
+    (tmp_path / "projectlib.py").write_text("def create(): pass\n", encoding="utf-8")
+    calls, refs = _analyze(tmp_path, """
+        import external as api
+        import projectlib
+        def run():
+            value = api.create()
+            value.use()
+    """, "api = projectlib; run()")
+    assert calls["value.use"].top_library in {"unknown", "local"}
+    assert "external" not in calls["api.create"].chain
+    assert refs["value"].top_library in {"unknown", "local"}
+
+
+def test_duplicate_wrapper_invocations_share_a_deferred_read():
+    from pcresolve.ownership.collect.single_file import SingleFileAnalyzer
+
+    code = "import alpha as api\nimport beta\ndef run0(): api.work()\n"
+    for i in range(1, 10):
+        code += f"def run{i}(): run{i-1}(); run{i-1}()\n"
+    tracer = SingleFileAnalyzer("example")
+    tracer.visit(ast.parse(code + "api = beta\nrun9()\n"))
+    closure = tracer.module_scope.bindings["run9"].inheritance_values[0]
+    assert len(closure.reads) == 1
+    assert list(tracer.invoked_imports.values()) == [("beta.work",)]
+
+
+def test_patched_old_base_does_not_poison_new_super_lookup(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        from old import Root
+        from replacement import Parent
+        def run():
+            class Child(Root):
+                def check(self):
+                    super().read()
+            obj = Child()
+            obj.read()
+    """, "Root.read = patch; Root = Parent; run()")
+    for name in ("obj.read", "super().read"):
+        _check(calls[name], "replacement", "replacement.Parent.read")
+
+
+def test_reused_consumer_rechecks_live_path_against_project_modules(tmp_path):
+    from pcresolve.ownership.analyzer import ProjectAnalyzer
+
+    consumer = tmp_path / "example.py"
+    consumer.write_text(dedent("""
+        import alpha as api
+        import selected
+        def run():
+            api.open()
+        api = selected
+        run()
+    """), encoding="utf-8")
+    analyzer = ProjectAnalyzer(str(tmp_path), reuse_source_facts=True)
+    call = next(c for c in analyzer.analyze().all_api_calls if c.func_name == "api.open")
+    _check(call, "selected", "selected.open")
+    cached = analyzer._source_fact_cache[str(consumer)]
+    (tmp_path / "selected.py").write_text("def open(): pass\n", encoding="utf-8")
+    call = next(c for c in analyzer.analyze().all_api_calls if c.func_name == "api.open")
+    assert analyzer._source_fact_cache[str(consumer)] is cached
+    assert call.top_library in {"unknown", "local"}
+    assert "selected" not in call.alternatives
+
+
+def test_rebinding_retains_every_receiver_attribute(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        import matplotlib.pyplot as api
+        import other
+        def run():
+            fig, ax = api.subplots()
+            fig.canvas.draw()
+            ax.xaxis.get_locator()
+    """, "run(); api = other")
+    _check(calls["fig.canvas.draw"], "matplotlib", "matplotlib.pyplot.subplots.canvas.draw")
+    _check(calls["ax.xaxis.get_locator"], "matplotlib",
+           "matplotlib.pyplot.subplots.xaxis.get_locator")
+
+
+def test_builtin_type_check_keeps_imported_class_intact(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        import vendor.service
+        def run():
+            if isinstance(obj, vendor.service.Route):
+                vendor.service.Route.open(obj)
+    """, "run()")
+    _check(calls["vendor.service.Route.open"], "vendor", "vendor.service.Route.open")
+
+
+def test_dotted_filename_does_not_make_a_captured_alias_local(tmp_path):
+    (tmp_path / "vendor.api.Root.Helper.py").write_text(dedent("""
+        from vendor.api import Root
+        import other
+        def run():
+            alias = Root.Helper
+            alias()
+        run()
+        Root = other
+    """), encoding="utf-8")
+    result = analyze_project(str(tmp_path))
+    call = next(c for c in result.all_api_calls if c.func_name == "alias")
+    _check(call, "vendor", "vendor.api.Root.Helper")

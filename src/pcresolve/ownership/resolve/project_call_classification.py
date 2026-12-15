@@ -18,6 +18,7 @@ from pcresolve.ownership.classification import classify_confidence
 from pcresolve.ownership.ir import ClassificationResult, REASON_DIRECT_IMPORT, REASON_FLOW_MERGE
 from pcresolve.ownership.ownership_contracts import _match_result_owner, _is_verified_result_owner
 from pcresolve.ownership.ownership_model import bounded_ownership_query
+from pcresolve.ownership.resolve.container_resolution import _tuple_source_item
 from pcresolve.ownership.sources import (
     CallResult, ContainerItem, ContainerIter, DerivedResult, InstanceMethod,
     PythonShape, SourceSet, SuperMethod, UnknownSource,
@@ -169,6 +170,10 @@ class ProjectCallClassificationMixin:
     #  @return Classified project-level call record.
     def _classified_call_record(
             self, module, call_detail, tracer, module_tracers):
+        if tracer.invoked_imports:
+            invoked = self._classify_invoked_call(call_detail, module, tracer, module_tracers)
+            if invoked is not None:
+                return invoked
         call_detail, base = self._prepared_call_base(
             module, call_detail, tracer, module_tracers)
         if (call_detail.get("top") == "unknown"
@@ -229,11 +234,7 @@ class ProjectCallClassificationMixin:
             parts = path.split(".")
             # A dotted filename alone cannot provide an importable package hierarchy.
             # 文件名中的点号不能证明存在对应的包层级。
-            limit = len(parts)
-            if path == module and "." in os.path.splitext(os.path.basename(
-                    call_detail.get("file_path", "")))[0]:
-                limit -= 1
-            if any(self.is_local(".".join(parts[:i])) for i in range(1, limit + 1)):
+            if self._local_import_path(path, module, call_detail.get("file_path", "")):
                 if len(paths) == 1:
                     return None
                 owners.append("unknown")
@@ -244,15 +245,9 @@ class ProjectCallClassificationMixin:
             else:
                 owners.append(self._apply_external_override_ambiguity(
                     call_detail, tracer, parts[0]))
-        top = owners[0] if len(set(owners)) == 1 else "unknown"
-        alternatives = sorted(set(owners) - {"local", "python", "unknown"})
-        classification = self.classify_source(
-            None, top, module, tracer, module_tracers, expand_origins=False)
-        reason = (REASON_FLOW_MERGE if top == "unknown" and len(paths) > 1 and alternatives
-                  else classification.reason)
-        confidence = (classify_confidence(reason, alternatives)
-                      if reason == REASON_FLOW_MERGE else classification.confidence)
-        record = dict(call_detail, top=top, reason=reason, confidence=confidence,
+        result = self._classify_path_owners(owners, module, tracer, module_tracers)
+        top, alternatives = result.library, result.alternatives
+        record = dict(call_detail, top=top, reason=result.reason, confidence=result.confidence,
                       alternatives=alternatives)
         if top in ("local", "python"):
             record["function_local_resolved_func"] = call_detail["func_name"]
@@ -267,6 +262,113 @@ class ProjectCallClassificationMixin:
             record["function_local_resolved_func"] = call_detail["func_name"]
             record["chain"] = alternatives if alternatives else [top]
         return record
+
+    ## Merge proven owners, preserving candidates across ambiguous invocations.
+    ## 合并有证据的归属，在调用存在歧义时保留候选。
+    #
+    #  @param owners Nonempty sequence of owner names.
+    #  @param module Calling module.
+    #  @param tracer Current file facts.
+    #  @param module_tracers Project facts.
+    #  @return Classification common to calls and symbol provenance.
+    def _classify_path_owners(self, owners, module, tracer, module_tracers):
+        top = owners[0] if len(set(owners)) == 1 else "unknown"
+        alternatives = sorted(set(owners) - {"local", "python", "unknown"})
+        result = self.classify_source(
+            None, top, module, tracer, module_tracers, expand_origins=False)
+        merged = top == "unknown" and bool(alternatives)
+        reason = REASON_FLOW_MERGE if merged else result.reason
+        confidence = classify_confidence(reason, alternatives) if merged else result.confidence
+        return ClassificationResult(top, reason, confidence, alternatives, result.is_usage_library)
+
+    ## Resolve a receiver or symbol from its producing call, respecting tuple field contracts.
+    ## 按生产调用解析接收者或符号，并遵守元组字段契约。
+    #
+    #  @param source Structured source from the main visit.
+    #  @param tracer Source file facts.
+    #  @return Observed paths or an empty tuple when ordinary resolution should apply.
+    def _invoked_result_paths(self, source, tracer):
+        result = source.container if isinstance(source, ContainerItem) else source
+        if not isinstance(result, CallResult):
+            return ()
+        paths = tracer.invoked_imports.get((result.call_lineno, result.call_col_offset), ())
+        if not paths:
+            return ()
+        if isinstance(source, ContainerItem):
+            if not result.tuple_fields:
+                return ()
+            field = _tuple_source_item(result.tuple_fields, source.index)
+            return tuple(dict.fromkeys(path if path == field else None for path in paths))
+        if result.tuple_fields:
+            position = result.call_lineno, result.call_col_offset
+            return (None,) if position in tracer.invalid_tuple_calls else ()
+        return paths if result.result_source is None else ()
+
+    ## Check actual local module prefixes, excluding a dotted source filename itself.
+    ## 检查项目本地模块前缀，排除文件名本身包含点号的当前源码文件。
+    #
+    #  @param path Fully qualified import or attribute path.
+    #  @param module Calling module.
+    #  @param filename Source file of the calling module.
+    #  @return Whether a project module shadows the path.
+    def _local_import_path(self, path, module, filename):
+        parts = path.split(".")
+        limit = len(parts)
+        if path == module and "." in os.path.splitext(os.path.basename(filename))[0]:
+            limit -= 1
+        return any(self.is_local(".".join(parts[:i])) for i in range(1, limit + 1))
+
+    ## Check project-local modules after loading reusable file facts.
+    ## 在加载可复用的文件事实后检查项目本地模块。
+    #
+    #  @param paths Paths at known invocations.
+    #  @param module Calling module.
+    #  @param tracer Current file facts.
+    #  @param module_tracers Project facts.
+    #  @return Merged classification with local imports excluded from library evidence.
+    def _classify_invoked_paths(self, paths, module, tracer, module_tracers):
+        filename = self.module_mapper.get_file_path(module) or ""
+        owners = []
+        for path in paths:
+            if not path or self._local_import_path(path, module, filename):
+                owners.append("unknown")
+            else:
+                owners.append(path.partition(".")[0])
+        return self._classify_path_owners(owners, module, tracer, module_tracers)
+
+    ## Use the same invocation evidence for the owner and the fully resolved callable.
+    ## 归属和完整可调用路径使用相同的调用时证据。
+    #
+    #  @param detail Original call facts.
+    #  @param module Calling module.
+    #  @param tracer Current file facts.
+    #  @param module_tracers Project facts.
+    #  @return Classified record or None to continue ordinary resolution.
+    def _classify_invoked_call(self, detail, module, tracer, module_tracers):
+        name = detail["func_name"]
+        position = detail["lineno"], detail["col_offset"]
+        paths = tracer.invoked_imports.get(position, ())
+        base = detail["base"]
+        suffix = ""
+        if not detail.get("import_callee"):
+            receiver = base.receiver if isinstance(base, InstanceMethod) else base
+            source = detail.get("import_receiver", receiver)
+            paths = self._invoked_result_paths(source, tracer)
+            if detail.get("receiver_container_kind") and not (
+                    isinstance(source, CallResult) and source.tuple_fields):
+                return None
+            if isinstance(base, InstanceMethod) or "import_receiver" in detail:
+                suffix = detail.get("import_suffix", "." + name.rsplit(".", 1)[-1])
+        if not paths:
+            return None
+        result = self._classify_invoked_paths(paths, module, tracer, module_tracers)
+        resolved = (paths[0] + suffix
+                    if len(paths) == 1 and result.library != "unknown" else name)
+        chain = [resolved, result.library] if result.library != "unknown" else (
+            result.alternatives or ["unknown"])
+        return dict(detail, top=result.library, reason=result.reason, confidence=result.confidence,
+                    alternatives=result.alternatives, chain=chain, base=resolved,
+                    function_local_resolved_func=resolved)
 
     ## Apply chained-call promotion and comprehension tuple boundaries.
     ## 应用链式调用提升，并处理推导式中的未知元组元素边界。
@@ -939,6 +1041,10 @@ class ProjectCallClassificationMixin:
     def _resolve_func_name(self, call_dict, module, tracer, _visited=None):
         if call_dict.get("function_local_resolved_func"):
             return call_dict["function_local_resolved_func"]
+        receiver = call_dict.get("import_receiver")
+        if (isinstance(receiver, CallResult) and receiver.tuple_fields
+                and (receiver.call_lineno, receiver.call_col_offset) in tracer.invoked_imports):
+            return call_dict["func_name"]
         func_name = call_dict.get("func_name", "")
         if not func_name:
             return func_name

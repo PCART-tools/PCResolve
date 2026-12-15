@@ -28,6 +28,7 @@ from pcresolve.ownership.collect.single_file_call_collection import SingleFileCa
 from pcresolve.ownership.collect.single_file_assignment import SingleFileAssignmentMixin
 from pcresolve.ownership.collect.single_file_source_resolution import SingleFileSourceResolutionMixin
 from pcresolve.ownership.collect.local_class_facts import LocalInheritanceMixin
+from pcresolve.ownership.collect.deferred_imports import DeferredImportMixin
 from pcresolve.ownership.collect.local_class_flow import LocalClassFlowMixin
 from pcresolve.ownership.collect.declared_members import DeclaredMemberMixin
 from pcresolve.ownership.collect.single_file_control_flow import SingleFileControlFlowMixin
@@ -67,7 +68,8 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
                          SingleFileControlFlowMixin,
                          SingleFileDefinitionMixin,
                          SingleFileContainerShapeMixin, LocalInheritanceMixin,
-                         LocalClassFlowMixin, DeclaredMemberMixin, ast.NodeVisitor):
+                         LocalClassFlowMixin, DeclaredMemberMixin, DeferredImportMixin,
+                         ast.NodeVisitor):
     _versioned_fields = {'symbol_refs': VersionedList}
     ## Initialize the analyzer with empty state.
     ## 使用空状态初始化分析器。
@@ -173,6 +175,10 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self._finite_name_guards = []
         self._finite_namespace_stability = {}
         self._module_tree = None
+        self._import_calls = {}
+        self._import_alias_reads = {}
+        self.invoked_imports = {}
+        self.invoked_aliases = {}
         self._tuple_call_guards = {}
         self.invalid_tuple_calls = frozenset()
         self._init_local_inheritance()
@@ -218,7 +224,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
     def visit_Module(self, node):
         self._module_tree = node
         self.generic_visit(node)
-        self._finish_tuple_calls()
+        self._finish_import_reads()
         self._finish_inheritance()
         for edge, value in self._mapping_edges:
             edge.mapping_targets, edge.mapping_targets_complete = value.targets()

@@ -60,6 +60,7 @@ class SingleFileCallCollectionMixin:
         location = self._call_location(node, func_name, parameters)
         self._snapshot_super_base_path(node, base, location)
         self._snapshot_call_assignment(func_name, location)
+        self._defer_import_call(node, location)
         # Chained call records precede the visit that binds their inner receiver.
         # 链式调用记录早于其内部接收者的求值，待接收者访问后补充证据。
         tracked = self._inheritance_classes and isinstance(node.func, (ast.Attribute, ast.Name))

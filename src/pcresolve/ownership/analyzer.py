@@ -658,6 +658,22 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
                 if self._analysis_budget is not None:
                     self._analysis_budget.checkpoint()
                 position = (ref.lineno, ref.col_offset, ref.symbol)
+                paths = tracer.invoked_aliases.get(position)
+                if not paths and tracer.invoked_imports:
+                    paths = self._invoked_result_paths(ref.source, tracer)
+                if paths:
+                    observed = self._classify_invoked_paths(paths, module, tracer, module_tracers)
+                    top = observed.library
+                    known = len(paths) == 1 and top != "unknown"
+                    evidence = [paths[0]] if known else observed.alternatives
+                    chain = _dedup_consecutive([ref.symbol, *evidence, top])
+                    result.append(SymbolProvenance(
+                        symbol=ref.symbol, kind=ref.kind, top_libraries=[top], top_library=top,
+                        chain=chain, scope_name=ref.scope_name,
+                        file_path=file_path or "", lineno=ref.lineno, col_offset=ref.col_offset,
+                        reason=observed.reason, confidence=observed.confidence,
+                        alternatives=observed.alternatives))
+                    continue
                 member = tracer.member_results.get(position)
                 source = ref.source
                 candidate = False

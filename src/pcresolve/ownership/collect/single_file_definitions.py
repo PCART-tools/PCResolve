@@ -655,6 +655,8 @@ class SingleFileDefinitionMixin:
                      and not (node.keywords or node.decorator_list) and len(node.bases) <= 1)
         super_base_path = None if supported else self._super_base_import_path(node)
         origins = self._inheritance_values(node.bases[0]) if supported and node.bases else ()
+        if len(origins) == 1 and isinstance(origins[0], ImportedBase):
+            origins = (self._defer_import(node.bases[0], origins[0]),)
         self.local.add(node.name)
         self._bind_target_name(node.name, "local", node)
         definitions = []

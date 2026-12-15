@@ -70,6 +70,8 @@ class SingleFileVisitorFacts:
         'call_site_objects',
         'symbol_refs',
         'member_results',
+        'invoked_imports',
+        'invoked_aliases',
         'invalid_tuple_calls',
         'module_scope',
         'scope_stack',
