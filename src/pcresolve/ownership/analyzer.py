@@ -657,26 +657,41 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
             for ref in tracer.symbol_refs:
                 if self._analysis_budget is not None:
                     self._analysis_budget.checkpoint()
-                direct_source = ref.source
+                position = (ref.lineno, ref.col_offset, ref.symbol)
+                member = tracer.member_results.get(position)
+                source = ref.source
+                candidate = False
+                if member:
+                    path, candidate = member
+                    parts = path.split(".")
+                    if any(self.is_local(".".join(parts[:i])) for i in range(1, len(parts) + 1)):
+                        member = None
+                        candidate = False
+                    else:
+                        source = CallResult(path, result_source=parts[0])
+                direct_source = source
                 if ref.kind == "parameter" and ref.scope_name:
                     direct_source = ParameterSource(
                         ref.scope_name, ref.symbol)
-                try:
-                    chain = self.trace_symbol(module, ref.symbol, module_tracers,
-                                               set(),
-                                               _direct_source=direct_source)
-                except RecursionError:
-                    # Preserve the direct source when recursive provenance exceeds Python's stack.
-                    # 递归来源追踪耗尽 Python 调用栈时，保留直接来源作为保守结果。
-                    chain = [source_display(ref.source)]
-                chain = _dedup_consecutive(chain)
-                top = self.extract_final_source(chain) if chain else ""
+                if member:
+                    # The declaration was evaluated before any later import rebinding.
+                    # 声明已在导入名被后续重绑之前完成求值。
+                    top = "unknown" if candidate else parts[0]
+                    chain = _dedup_consecutive([ref.symbol, source_display(source), top])
+                else:
+                    try:
+                        chain = self.trace_symbol(module, ref.symbol, module_tracers, set(),
+                                                  _direct_source=direct_source)
+                    except RecursionError:
+                        chain = [source_display(source)]
+                    chain = _dedup_consecutive(chain)
+                    top = self.extract_final_source(chain) if chain else ""
                 if top and top not in ("local", "python", "unknown", ""):
                     if '.' not in top and not self._is_prov_import_backed(top, module_tracers):
                         ## 1.0.5 P2: explicit result_source confirms library
                         #  identity even without import statement evidence.
-                        rs = getattr(ref.source, 'result_source', None)
-                        if (isinstance(ref.source, CallResult)
+                        rs = getattr(source, 'result_source', None)
+                        if (isinstance(source, CallResult)
                                 and isinstance(rs, str)
                                 and rs not in ("local", "python", "unknown", "")
                                 and rs.split(".")[0] == top):
@@ -685,8 +700,8 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
                             top = "local"
                 tops = [top] if top else []
                 cr = self.classify_source(
-                    ref.source, top, module, tracer, module_tracers,
-                    expand_origins=False, symbol=ref.symbol, kind=ref.kind)
+                    source, top, module, tracer, module_tracers,
+                    expand_origins=candidate, symbol=ref.symbol, kind=ref.kind)
                 prov = SymbolProvenance(
                     symbol=ref.symbol,
                     kind=ref.kind,

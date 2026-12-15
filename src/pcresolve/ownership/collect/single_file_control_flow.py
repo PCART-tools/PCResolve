@@ -604,11 +604,14 @@ class SingleFileControlFlowMixin:
             self._visit_function_if(node, receiver_guard)
             return
 
+        self._start_inheritance_path()
         scope_base = self.current_scope().snapshot()
         symbols_base = self.symbols.snapshot()
 
         self._visit_guarded_nodes(node.body, receiver_guard, node.test)
         scope_left = self.current_scope().snapshot()
+        inheritance_left = self._inheritance_path()
+        self._restore_inheritance_path()
 
         self.current_scope().restore(scope_base)
         self.symbols.restore(symbols_base)
@@ -620,6 +623,7 @@ class SingleFileControlFlowMixin:
         else:
             scope_right = scope_base
 
+        inheritance_right = self._inheritance_path()
         merged = merge_snapshots(scope_base, scope_left, scope_right)
         for name, value in list(merged.items()):
             if not isinstance(value, Binding):
@@ -628,6 +632,7 @@ class SingleFileControlFlowMixin:
                     scope_kind=self.current_scope().kind,
                 )
         self.current_scope().restore(merged)
+        self._finish_inheritance_path(inheritance_left, inheritance_right)
         for name, binding in merged.items():
             if isinstance(binding, Binding):
                 self.symbols.add(name, binding.source)

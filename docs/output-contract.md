@@ -413,6 +413,21 @@ guaranteed precise resolution:
   The path follows the source import, including any library re-export.
   Conflicting receiver bindings can return `unknown` with candidate libraries.
   A visible write to the selected member can invalidate the inherited path.
+- **Declared class members** use the import binding at the declaration.
+  For `part: kit.Widget = kit.Widget()`, a read such as `Box.part`,
+  `getattr(Box, "part")`, or `vars(Box)["part"]` can resolve a following
+  `.start()` to `kit.Widget.start`. A simple local accessor can supply the same
+  evidence through its return expression. If neither a matching annotation nor
+  the class's own base identifies the imported callable as a type, the factory
+  only supplies a candidate. A visible replacement of the member or accessor
+  invalidates the corresponding read.
+  For an inherited class attribute, `Box.catalog.find("part")` can resolve
+  through the base import as `kit.Base.catalog.find`. For an instance, the
+  same inference requires the literal to match a declaration from the same
+  library, since an instance attribute may hold an unrelated object.
+  The literal alone cannot prove which object the external method returns.
+  A matching declaration can supply `kit` in `alternatives` while the
+  returned object's primary owner remains `unknown`.
 - **Zero-argument `super()` methods**: for a statically known direct single
   external base, the hint uses the base's import path and method name
   (e.g. `tensorflow.keras.layers.Layer.get_config`). Unsupported or ambiguous

@@ -5,8 +5,8 @@
 import ast
 from dataclasses import dataclass, field, replace
 
-from pcresolve.ownership.builtin_ownership import _has_builtin_shape_method
-from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_FUNCTION, SCOPE_MODULE
+from pcresolve.ownership.builtin_ownership import _has_builtin_shape_method, _is_builtin
+from pcresolve.ownership.scope import Binding, SCOPE_CLASS, SCOPE_FUNCTION, SCOPE_MODULE
 
 
 _LOOKUP_HOOKS = {"__bases__", "__getattribute__", "__getattr__"}
@@ -30,6 +30,38 @@ class ImportedBase:
 class ClassValue:
     class_key: int
     construction: ast.AST = None
+    capture: tuple = field(default=(), compare=False)
+
+
+## A named attribute reached through an imported base.
+## 经由导入基类取得的具名属性。
+@dataclass(frozen=True)
+class InheritedAttribute:
+    receiver: ClassValue
+    name: str
+    capture: tuple = field(default=(), compare=False)
+
+
+## One deferred read of a class member, checked at each known invocation.
+## 在每个可见调用位置验证的一次延迟类成员读取。
+@dataclass(eq=False)
+class MemberRead:
+    receiver: ClassValue
+    name: str
+    accessor: str
+    valid: bool = True
+
+
+## A direct class declaration and the evidence used to select it.
+## 直接类成员声明及选取该成员的证据。
+@dataclass(frozen=True)
+class DeclaredMember:
+    class_key: int
+    name: str
+    origin: ImportedBase
+    typed: bool
+    lookup_index: int = -1
+    read: MemberRead = None
     capture: tuple = field(default=(), compare=False)
 
 
@@ -82,6 +114,8 @@ class MethodEffects:
     binding_key: int = 0
     closure: ClosureEffects = None
     calls: set = field(default_factory=set)
+    selector: tuple = ()
+    selector_guard: tuple = ()
 
 
 ## Members declared by one lexical class definition.
@@ -89,8 +123,10 @@ class MethodEffects:
 @dataclass
 class ClassFacts:
     bases: tuple
+    resolve_inherited: bool
     members: frozenset = frozenset()
     methods: dict = field(default_factory=dict)
+    declarations: dict = field(default_factory=dict)
 
 
 ## Merge possible values without allowing unbounded growth.
@@ -112,25 +148,6 @@ def _attribute_root(expression):
     while isinstance(expression, ast.Attribute):
         expression = expression.value
     return expression
-
-
-## Recognize a named attribute changed by setattr or delattr.
-## 识别 setattr 或 delattr 修改的属性。
-#
-#  @param node Call expression.
-#  @return Receiver expression and member name, or None for a non-mutation.
-def _attribute_mutation(node):
-    func = node.func
-    if isinstance(func, ast.Name) and func.id in ("setattr", "delattr") and len(node.args) >= 2:
-        return node.args[0], _literal_name(node.args[1])
-    if (isinstance(func, ast.Attribute) and func.attr in ("__setattr__", "__delattr__")
-            and node.args):
-        if isinstance(func.value, ast.Name) and func.value.id in ("object", "type"):
-            if len(node.args) >= 2:
-                return node.args[0], _literal_name(node.args[1])
-        else:
-            return func.value, _literal_name(node.args[0])
-    return None
 
 
 ## Read a statically spelled member name.
@@ -170,13 +187,14 @@ def _may_be_patched(path, member, patches):
 ## Track inheritance identities and visible effects alongside ordinary bindings.
 ## 与普通绑定同步追踪继承身份和可见副作用。
 class LocalInheritanceMixin:
-    ## Identify a function-local class from its enclosing scope's live binding.
-    ## 根据外围作用域的当前绑定识别函数局部类。
+    ## Identify a tracked class from its enclosing scope's live binding.
+    ## 根据外围作用域的当前绑定识别受追踪的类。
     #
     #  @param scope Possible class scope.
     #  @return Class binding key, or None outside a supported class body.
     def _inheritance_class_key(self, scope):
-        if scope is None or scope.kind != SCOPE_CLASS or scope.parent.kind != SCOPE_FUNCTION:
+        if (scope is None or scope.kind != SCOPE_CLASS
+                or scope.parent.kind not in (SCOPE_FUNCTION, SCOPE_MODULE)):
             return None
         binding = scope.parent.bindings.get(scope.name)
         return self._binding_key(binding) if binding is not None else None
@@ -205,6 +223,12 @@ class LocalInheritanceMixin:
     def _finish_inheritance_class(self, cls):
         bindings = self.current_scope().bindings
         cls.members = frozenset(bindings)
+        key = self._inheritance_class_key(self.current_scope())
+        for name, binding in bindings.items():
+            values = binding.inheritance_values
+            if values and len(values) == 1 and isinstance(values[0], DeclaredMember):
+                if values[0].name == name and values[0].class_key == key:
+                    cls.declarations[name] = values[0]
         cls.methods = {
             name: method for name, method in cls.methods.items()
             if name in bindings and method.binding_key == self._binding_key(bindings[name])
@@ -226,13 +250,19 @@ class LocalInheritanceMixin:
         args = node.args.posonlyargs + node.args.args
         if args and method.descriptor != "staticmethod":
             parameter = args[0]
-            if parameter.arg not in self.current_scope().bindings:
-                self._bind_target_name(parameter.arg, "local", parameter, "parameter")
             # Let the ordinary closure machinery substitute the invoked receiver.
             # 交给现有闭包逻辑，在调用时换入实际接收者。
             instance = node if method.descriptor == "instance" else None
-            capture = (id(self.current_scope()), parameter.arg, instance)
-            self._set_inheritance_values(parameter.arg, (ClassValue(key, instance, capture),))
+            body = self.current_scope()
+            capture = (id(body), parameter.arg, instance)
+            values = (ClassValue(key, instance, capture),)
+            if parameter.arg in body.bindings:
+                self._set_inheritance_values(parameter.arg, values)
+            else:
+                body.implicit_receiver = Binding(
+                    parameter.arg, "local", body.kind, parameter.lineno, parameter.col_offset,
+                    binding_kind="parameter", inheritance_values=values)
+            method.selector = self._member_selector(node, method, args)
         return method
 
     ## Apply a method's writes to the invoked receiver, following local calls once.
@@ -321,6 +351,9 @@ class LocalInheritanceMixin:
     #  @return None.
     def _init_local_inheritance(self):
         self._inheritance_classes = {}
+        self.member_results = {}
+        self._member_assignments = {}
+        self._pending_member_calls = {}
         self._inheritance_expressions = {}
         self._inheritance_elements = {}
         self._inheritance_writes = set()
@@ -343,7 +376,7 @@ class LocalInheritanceMixin:
             if scope is not current and scope.kind == SCOPE_CLASS:
                 continue
             lexical = self._inheritance_lexical.get(id(scope))
-            binding = scope.bindings.get(name)
+            binding = scope.receiver_binding(name)
             if binding is not None:
                 return binding, scope
             if lexical and name in lexical.globals:
@@ -360,11 +393,28 @@ class LocalInheritanceMixin:
     def _inheritance_name_values(self, name):
         binding, scope = self._inheritance_binding(name)
         values = self._inheritance_binding_values(name, binding, scope)
-        if (values and self._inheritance_bodies and scope.kind == SCOPE_FUNCTION
-                and self._inheritance_bodies[-1].scope is not scope):
-            return tuple(replace(value, capture=(id(scope), name, value.construction))
-                         if isinstance(value, ClassValue) else value for value in values)
-        return values
+        if (not values or not self._inheritance_bodies
+                or scope.kind not in (SCOPE_FUNCTION, SCOPE_MODULE)
+                or self._inheritance_bodies[-1].scope is scope):
+            return values
+        return self._captured_receivers(values, scope, name)
+
+    ## Preserve the binding that supplies a free name or a default argument.
+    ## 保留提供自由变量或默认参数的绑定。
+    #
+    #  @param values Current receiver identities.
+    #  @param scope Scope providing the binding.
+    #  @param name Captured name.
+    #  @return Alternatives to validate at invocation.
+    def _captured_receivers(self, values, scope, name):
+        captured = []
+        for value in values:
+            if isinstance(value, ClassValue):
+                value = replace(value, capture=(id(scope), name, value.construction))
+            elif isinstance(value, (InheritedAttribute, DeclaredMember)):
+                value = replace(value, capture=(id(scope), name, None))
+            captured.append(value)
+        return tuple(captured)
 
     ## Decode one of the ownership scope's bindings.
     ## 解读归属作用域中的一个绑定。
@@ -408,6 +458,10 @@ class LocalInheritanceMixin:
                         if scope is None or scope is owner:
                             return self._inheritance_binding_values(dotted, imported, owner)
             return tuple(self._inheritance_attribute(value, node.attr) for value in values)
+        if isinstance(node, ast.Subscript) and self._inheritance_classes:
+            name = _literal_name(node.slice)
+            if name is not None:
+                return self._namespace_members(self._inheritance_values(node.value), name)
         if isinstance(node, (ast.Call, ast.NamedExpr, ast.IfExp, ast.Lambda)):
             return self._inheritance_expressions.get(node, ())
         kinds = {ast.Dict: "dict", ast.List: "list", ast.Set: "set", ast.Tuple: "tuple"}
@@ -422,12 +476,15 @@ class LocalInheritanceMixin:
     #  @param name Attribute name.
     #  @return Converted identity or None.
     def _inheritance_attribute(self, value, name):
-        if name == "__dict__" and isinstance(value, (ImportedBase, ClassValue)):
+        if name == "__dict__" and isinstance(
+                value, (ImportedBase, ClassValue, DeclaredMember, InheritedAttribute)):
             return MemberNamespace(value)
         if isinstance(value, ImportedBase):
             return replace(value, path=value.path + "." + name)
         if name == "__class__" and isinstance(value, ClassValue) and value.construction:
             return ClassValue(value.class_key)
+        if isinstance(value, ClassValue):
+            return self._class_attribute_value(value, name)
         return None
 
     ## Register a source class using the same binding later used at receiver lookup.
@@ -447,28 +504,55 @@ class LocalInheritanceMixin:
                         break
                 base = replace(base, guarded=True)
             guarded.append(base)
-        self._inheritance_classes[key] = ClassFacts(tuple(guarded))
+        resolve_inherited = bool(bases) and self.current_scope().kind == SCOPE_FUNCTION
+        self._inheritance_classes[key] = ClassFacts(tuple(guarded), resolve_inherited)
         binding.inheritance_values = (ClassValue(key),)
         return self._inheritance_classes[key]
 
-    ## Identify builtin staticmethod and classmethod descriptors.
-    ## 识别内置 staticmethod 与 classmethod 描述符。
+    ## Resolve a builtin through its lexical binding or a proven builtins import.
+    ## 通过词法绑定或经过验证的 builtins 导入识别内置名称。
+    #
+    #  @param node Callable or decorator expression.
+    #  @return Builtin name or None when shadowed, absent or ambiguous.
+    def _native_callable_name(self, node):
+        if isinstance(node, ast.Name) and self._inheritance_binding(node.id) == (None, None):
+            return node.id if _is_builtin(node.id) else None
+        if isinstance(node, ast.Attribute) and not _is_builtin(node.attr):
+            return None
+        if isinstance(node, (ast.Name, ast.Attribute)):
+            values = self._inheritance_values(node)
+            if len(values) == 1 and isinstance(values[0], ImportedBase):
+                prefix, _, name = values[0].path.rpartition(".")
+                if prefix == "builtins" and not _may_be_patched(
+                        prefix, name, self._inheritance_import_patches()):
+                    return name
+        return None
+
+    ## Resolve a builtin decorator without trusting its spelling.
+    ## 依据绑定识别内置装饰器。
     #
     #  @param node Decorator expression.
-    #  @return Confirmed descriptor name or None for a shadowed or ambiguous name.
+    #  @return Supported descriptor name or None.
     def _native_inheritance_descriptor(self, node):
-        names = ("staticmethod", "classmethod")
-        root = _attribute_root(node)
-        if not isinstance(root, ast.Name):
-            return None
-        binding, scope = self._inheritance_binding(root.id)
-        if node is root and binding is None and scope is None:
-            return root.id if root.id in names else None
-        values = self._inheritance_values(node)
-        for name in names:
-            if values and all(isinstance(value, ImportedBase)
-                              and value.path == "builtins." + name for value in values):
-                return name
+        name = self._native_callable_name(node)
+        return name if name in ("staticmethod", "classmethod") else None
+
+    ## Distinguish a builtin attribute write from an arbitrary callback.
+    ## 区分内置属性写入与任意回调。
+    #
+    #  @param node Call expression.
+    #  @param native Resolved builtin callable name.
+    #  @return Modified receiver and member, or None for an opaque call.
+    def _attribute_mutation(self, node, native):
+        func = node.func
+        if native in ("setattr", "delattr") and len(node.args) >= 2:
+            return node.args[0], _literal_name(node.args[1])
+        if isinstance(func, ast.Attribute) and func.attr in ("__setattr__", "__delattr__"):
+            if self._native_callable_name(func.value) in ("object", "type"):
+                if len(node.args) >= 2:
+                    return node.args[0], _literal_name(node.args[1])
+            elif len(node.args) == (2 if func.attr == "__setattr__" else 1):
+                return func.value, _literal_name(node.args[0])
         return None
 
     ## Publish the identity of a constructor expression or a known builtin result.
@@ -476,8 +560,9 @@ class LocalInheritanceMixin:
     #
     #  @param node Call expression.
     #  @param callees Target identities captured before visiting the arguments.
+    #  @param native Builtin identity captured at the same point.
     #  @return None.
-    def _inheritance_constructor(self, node, callees):
+    def _inheritance_constructor(self, node, callees, native):
         values = []
         for callee in callees:
             value = None
@@ -492,11 +577,8 @@ class LocalInheritanceMixin:
             values.append(value)
         if any(values):
             self._inheritance_expressions[node] = tuple(values)
-        elif not callees and isinstance(node.func, ast.Name):
-            name = node.func.id
-            binding, _ = self._inheritance_binding(name)
-            if binding is None and name in ("dict", "list", "set", "tuple", "str"):
-                self._inheritance_expressions[node] = (BuiltinValue(name),)
+        elif native in ("dict", "list", "set", "tuple", "str"):
+            self._inheritance_expressions[node] = (BuiltinValue(native),)
 
     ## Capture literal elements as the main visitor evaluates them, before later rebindings.
     ## 在主访问器逐个求值字面量元素时记录身份，避免后续重绑污染先前元素。
@@ -541,6 +623,10 @@ class LocalInheritanceMixin:
         values, elements = rhs
         if isinstance(target, ast.Name):
             self._set_inheritance_values(target.id, values)
+            if (len(values) == 1 and isinstance(values[0], DeclaredMember)
+                    and self.current_scope().kind != SCOPE_CLASS):
+                position = (target.lineno, target.col_offset, target.id)
+                self._member_assignments[position] = values[0]
             if isinstance(value, ast.Name) and values:
                 for path in self._inheritance_paths:
                     if path.track_changes and path.scope is self.current_scope():
@@ -613,7 +699,7 @@ class LocalInheritanceMixin:
             return
         body = self._inheritance_bodies[-1]
         if scope is body.scope:
-            binding = scope.bindings.get(capture[1])
+            binding = scope.receiver_binding(capture[1])
             if binding is not None and binding.binding_kind == "parameter":
                 body.captures.add(capture)
             return
@@ -636,6 +722,12 @@ class LocalInheritanceMixin:
                 value = value.owner
             if isinstance(value, ImportedBase):
                 self._add_inheritance_write((value.path, member))
+            elif isinstance(value, (InheritedAttribute, DeclaredMember)):
+                if isinstance(value, InheritedAttribute):
+                    value = InheritedAttribute(ClassValue(value.receiver.class_key), value.name)
+                else:
+                    value = replace(value, lookup_index=-1, read=None)
+                self._add_inheritance_write((value, None if member == "__dict__" else member))
             elif isinstance(value, ClassValue):
                 if value.capture and self._inheritance_bodies:
                     scope_id, name, construction = value.capture
@@ -696,14 +788,19 @@ class LocalInheritanceMixin:
     #
     #  @param node Call expression.
     #  @param callees Call target alternatives before argument evaluation.
+    #  @param native Builtin identity at the call.
     #  @return None.
-    def _visit_inheritance_arguments(self, node, callees):
+    def _visit_inheritance_arguments(self, node, callees, native):
         self.visit(node.func)
+        record = self._pending_member_calls.pop(node, None)
+        if record is not None:
+            self._snapshot_inheritance_member(node, record)
+            self._defer_inheritance_member(record)
         if isinstance(node.func, ast.Lambda):
             callees = self._inheritance_values(node.func)
         receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
         receivers = self._inheritance_values(receiver) if receiver is not None else ()
-        mutation = _attribute_mutation(node)
+        mutation = self._attribute_mutation(node, native)
         arguments = []
         for arg in node.args:
             self.visit(arg)
@@ -712,8 +809,9 @@ class LocalInheritanceMixin:
         for keyword in node.keywords:
             self.visit(keyword)
             keywords.append(self._inheritance_values(keyword.value))
-        if (isinstance(node.func, ast.Name) and node.func.id == "super"
-                and self._inheritance_binding("super") == (None, None)):
+        if self._inheritance_classes:
+            self._capture_member_expression(node, native, receivers, arguments)
+        if native in ("super", "getattr", "vars"):
             return
         if mutation:
             target, member = mutation
@@ -753,7 +851,9 @@ class LocalInheritanceMixin:
         original, method = record["function_local_member"]
         origins = []
         for receiver in record["_inheritance_receiver_values"]:
-            if not isinstance(receiver, ClassValue) or not receiver.capture:
+            if isinstance(receiver, (InheritedAttribute, DeclaredMember)):
+                values = self._live_member_receiver(receiver, bindings)
+            elif not isinstance(receiver, ClassValue) or not receiver.capture:
                 values = (receiver,)
             else:
                 scope_id, name, construction = receiver.capture
@@ -776,7 +876,7 @@ class LocalInheritanceMixin:
                     origins.append(origin)
         # Keep writes and control-flow blockers that precede the read inside the body.
         # 保留函数体内部在读取前发生的写入及控制流阻断。
-        if None in original:
+        if None in original and origins != ["python"]:
             origins.append(None)
         previous = record.get("_inheritance_invoked", ())
         record["_inheritance_invoked"] = merge_values((*previous, *origins))
@@ -806,18 +906,22 @@ class LocalInheritanceMixin:
             scope = scopes.get(scope_id)
             if scope is None:
                 return ()
-            return self._inheritance_binding_values(name, scope.bindings.get(name), scope)
+            return self._inheritance_binding_values(name, scope.receiver_binding(name), scope)
 
         for index in callee.reads:
+            if isinstance(index, MemberRead):
+                self._check_member_read(index, callee, scopes, bindings)
+                continue
             record = self._inheritance_deferred[index]
             # A wrapper body cannot freeze a variable owned by an outer function.
             # 转调函数定义时，不能提前固定其外层函数的自由变量。
             if self._inheritance_bodies:
                 caller = self._inheritance_bodies[-1]
-                if any(isinstance(value, ClassValue) and value.capture
-                       and value.capture[0] in scopes
-                       and value.capture[0] not in (callee.scope_id, id(caller.scope))
-                       for value in record["_inheritance_receiver_values"]):
+                captures = (self._receiver_capture(value)
+                            for value in record["_inheritance_receiver_values"])
+                if any(item and item[0] in scopes
+                       and item[0] not in (callee.scope_id, id(caller.scope))
+                       for item in captures):
                     caller.reads.append(index)
                     continue
             self._resolve_inheritance_read(record, bindings)
@@ -842,17 +946,14 @@ class LocalInheritanceMixin:
     #  @param method Called member name.
     #  @return Candidate paths, None for a blocker, or reserved local/Python markers.
     def _inheritance_member(self, value, method):
+        if isinstance(value, (InheritedAttribute, DeclaredMember)):
+            return self._member_origins(value, method)
         if isinstance(value, BuiltinValue):
             return ("python",) if _has_builtin_shape_method(value.kind, method) else (None,)
         if not isinstance(value, ClassValue):
             return (None,)
         cls = self._inheritance_classes[value.class_key]
-        class_value = ClassValue(value.class_key)
-        if any((class_value, name) in self._inheritance_writes
-               for name in {None, method} | _LOOKUP_HOOKS):
-            return (None,)
-        if value.construction and any((value, name) in self._inheritance_writes
-                                      for name in (None, method, "__class__")):
+        if self._member_was_changed(value, method):
             return (None,)
         if method in cls.methods:
             return ("",)
@@ -860,6 +961,20 @@ class LocalInheritanceMixin:
             return (None,)
         return tuple(base if isinstance(base, ImportedBase) and not _may_be_patched(
             base.path, method, self._inheritance_import_patches()) else None for base in cls.bases)
+
+    ## Check writes to this member on the class and on its specific instance.
+    ## 检查类及特定实例上对当前成员的写入。
+    #
+    #  @param value Class or instance identity.
+    #  @param method Requested member.
+    #  @return Whether a write can affect this lookup.
+    def _member_was_changed(self, value, method):
+        class_value = ClassValue(value.class_key)
+        if any((class_value, name) in self._inheritance_writes
+               for name in {None, method} | _LOOKUP_HOOKS):
+            return True
+        return value.construction is not None and any(
+            (value, name) in self._inheritance_writes for name in (None, method, "__class__"))
 
     ## Extract path-keyed import writes from the current effect set.
     ## 从当前副作用集合提取按导入路径索引的写入。
@@ -879,17 +994,49 @@ class LocalInheritanceMixin:
         if not self._inheritance_classes or not isinstance(node.func, ast.Attribute):
             return
         receiver = node.func.value
-        if not isinstance(receiver, (ast.Name, ast.NamedExpr)):
+        if not isinstance(receiver, (ast.Name, ast.NamedExpr, ast.Attribute, ast.Call,
+                                     ast.Subscript)):
             return
         values = self._inheritance_values(receiver)
-        if not any(isinstance(value, ClassValue) and not isinstance(
-                value.construction, (ast.FunctionDef, ast.AsyncFunctionDef)) for value in values):
-            return
         method = node.func.attr
+        if (location.get("receiver_container_kind") and location.get("top") == "python"
+                and len(values) == 1 and isinstance(values[0], InheritedAttribute)):
+            return
+        if not any(isinstance(value, (DeclaredMember, InheritedAttribute)) for value in values):
+            if not isinstance(receiver, (ast.Name, ast.NamedExpr)):
+                return
+            if not any(isinstance(value, ClassValue)
+                       and self._inheritance_classes[value.class_key].resolve_inherited
+                       and not isinstance(value.construction,
+                                          (ast.FunctionDef, ast.AsyncFunctionDef))
+                       for value in values):
+                return
         origins = tuple(dict.fromkeys(
             path for value in values for path in self._inheritance_member(value, method)))
+        if len(values) == 1 and isinstance(values[0], InheritedAttribute):
+            self._capture_member_candidate(node, values[0], origins, location)
+        # An instance attribute may store an unrelated object initialized by a base.
+        # 实例属性可能存放基类初始化的其他对象，需有与声明对应的选择证据。
+        if "_member_selection" not in location and any(
+                isinstance(value, InheritedAttribute) and value.receiver.construction
+                for value in values):
+            return
         location["function_local_member"] = origins, method
         location["_inheritance_receiver_values"] = values
+
+    ## Identify the free binding that must still be live at invocation.
+    ## 获取在调用时仍需有效的自由变量绑定。
+    #
+    #  @param value Receiver or attribute derived from a receiver.
+    #  @return Capture details or an empty tuple.
+    def _receiver_capture(self, value):
+        if isinstance(value, InheritedAttribute):
+            return value.capture or value.receiver.capture
+        if isinstance(value, DeclaredMember) and value.read and not value.capture:
+            return value.read.receiver.capture
+        if isinstance(value, (ClassValue, DeclaredMember)):
+            return value.capture
+        return ()
 
     ## Remember a record for validation against final enclosing bindings.
     ## 记录调用以便用最终外围绑定验证。
@@ -900,7 +1047,13 @@ class LocalInheritanceMixin:
         evidence = record.get("function_local_member")
         if evidence is None:
             return
-        captured = any(isinstance(value, ClassValue) and value.capture
+        selection = record.pop("_member_selection", None)
+        if selection is not None:
+            node, field = selection
+            selected = replace(field, lookup_index=len(self._inheritance_deferred))
+            self._inheritance_expressions[node] = (selected,)
+            record["_selected_member"] = field.origin
+        captured = any(self._receiver_capture(value)
                        for value in record["_inheritance_receiver_values"])
         guarded = any(isinstance(base, ImportedBase) and base.guarded
                       and self._inheritance_guard_scopes[base.scope_id].kind == SCOPE_FUNCTION
@@ -913,6 +1066,31 @@ class LocalInheritanceMixin:
                 path.receivers[id(record)] = path.aliases.get(name, name)
         self._inheritance_deferred.append(record)
 
+    ## Check an imported origin against late rebinding and visible module patches.
+    ## 结合后续重新绑定及可见模块修改验证导入来源。
+    #
+    #  @param origin Imported receiver identity.
+    #  @param method Member being used.
+    #  @param patches Visible writes to imports.
+    #  @return Whether the captured origin is still supported.
+    def _valid_inheritance_origin(self, origin, method, patches):
+        if not origin.guarded:
+            return True
+        scope = self._inheritance_guard_scopes.get(origin.scope_id)
+        if scope is None:
+            return False
+        binding = scope.bindings.get(origin.name)
+        if binding is None or self._binding_key(binding) != origin.binding_key:
+            return False
+        if binding.inheritance_values is not None and not any(
+                isinstance(value, ImportedBase) and value.binding_key == origin.binding_key
+                for value in binding.inheritance_values):
+            return False
+        return scope.kind != SCOPE_MODULE or not (
+            self._inheritance_module_wildcard
+            or origin.name in self._inheritance_module_rebinds
+            or _may_be_patched(origin.path, method, patches))
+
     ## Validate guarded imports and strip transient values from call records.
     ## 验证受保护的导入并移除调用记录中的临时值。
     #
@@ -922,32 +1100,33 @@ class LocalInheritanceMixin:
         for record in self._inheritance_deferred:
             origins, method = record.pop("function_local_member")
             origins = record.pop("_inheritance_invoked", origins)
-            record.pop("_inheritance_receiver_values", None)
+            receivers = record.pop("_inheritance_receiver_values")
+            field = record.pop("_selected_member", None)
+            if not self._valid_member_receivers(receivers, patches):
+                continue
             paths = []
             invalid = False
             for origin in origins:
                 if not isinstance(origin, ImportedBase):
                     paths.append(origin)
                     continue
-                scope = (self._inheritance_guard_scopes.get(origin.scope_id)
-                         if origin.guarded else None)
-                if scope is not None:
-                    binding = scope.bindings.get(origin.name)
-                    if (binding is None or self._binding_key(binding) != origin.binding_key
-                            or (binding.inheritance_values is not None and not any(
-                                isinstance(value, ImportedBase)
-                                and value.binding_key == origin.binding_key
-                                for value in binding.inheritance_values))
-                            or (scope.kind == SCOPE_MODULE and (
-                                self._inheritance_module_wildcard
-                                or origin.name in self._inheritance_module_rebinds
-                                or _may_be_patched(origin.path, method, patches)))):
-                        invalid = True
-                        paths.append(None)
-                        continue
+                if not self._valid_inheritance_origin(origin, method, patches):
+                    invalid = True
+                    paths.append(None)
+                    continue
                 paths.append(origin.path)
             if not invalid or any(path is not None for path in paths):
                 record["function_local_member"] = tuple(dict.fromkeys(paths)), method
+                if (field is not None and len(paths) == 1 and paths[0]
+                        and self._valid_inheritance_origin(field, "__new__", patches)):
+                    record["member_result"] = True
+        for position, value in self._member_assignments.items():
+            if (self._valid_member_receivers((value,), patches)
+                    and self._valid_inheritance_origin(value.origin, "__new__", patches)):
+                candidate = not value.typed or value.lookup_index >= 0
+                self.member_results[position] = value.origin.path, candidate
+        self._member_assignments.clear()
+        self._pending_member_calls.clear()
         self._inheritance_deferred.clear()
         self._inheritance_guard_scopes.clear()
         self._inheritance_expressions.clear()
@@ -1031,9 +1210,7 @@ class LocalInheritanceMixin:
                   tuple(defaults.items())))
         self._inheritance_writes = self._inheritance_writes.copy()
         for name, values in defaults.items():
-            guarded = tuple(replace(value, capture=(id(scope), name, value.construction))
-                            if isinstance(value, ClassValue) else value for value in values)
-            self._set_inheritance_values(name, guarded)
+            self._set_inheritance_values(name, self._captured_receivers(values, scope, name))
 
     ## Summarize deferred reads and writes and restore the enclosing write state.
     ## 汇总延迟读写并恢复外围写入状态。

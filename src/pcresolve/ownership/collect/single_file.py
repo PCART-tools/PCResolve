@@ -29,6 +29,7 @@ from pcresolve.ownership.collect.single_file_assignment import SingleFileAssignm
 from pcresolve.ownership.collect.single_file_source_resolution import SingleFileSourceResolutionMixin
 from pcresolve.ownership.collect.local_class_facts import LocalInheritanceMixin
 from pcresolve.ownership.collect.local_class_flow import LocalClassFlowMixin
+from pcresolve.ownership.collect.declared_members import DeclaredMemberMixin
 from pcresolve.ownership.collect.single_file_control_flow import SingleFileControlFlowMixin
 from pcresolve.ownership.collect.single_file_definitions import SingleFileDefinitionMixin
 from pcresolve.ownership.collect.single_file_container_shapes import (
@@ -66,7 +67,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
                          SingleFileControlFlowMixin,
                          SingleFileDefinitionMixin,
                          SingleFileContainerShapeMixin, LocalInheritanceMixin,
-                         LocalClassFlowMixin, ast.NodeVisitor):
+                         LocalClassFlowMixin, DeclaredMemberMixin, ast.NodeVisitor):
     _versioned_fields = {'symbol_refs': VersionedList}
     ## Initialize the analyzer with empty state.
     ## 使用空状态初始化分析器。

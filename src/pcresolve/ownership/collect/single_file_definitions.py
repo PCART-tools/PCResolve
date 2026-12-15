@@ -652,22 +652,25 @@ class SingleFileDefinitionMixin:
     def visit_ClassDef(self, node):
         super_base_path = self._super_base_import_path(node)
         scope = self.current_scope()
-        bases = ()
-        if (scope.kind == SCOPE_FUNCTION and len(node.bases) == 1
-                and not (node.keywords or node.decorator_list)):
-            bases = self._inheritance_values(node.bases[0])
+        supported = (scope.kind in (SCOPE_FUNCTION, SCOPE_MODULE)
+                     and not (node.keywords or node.decorator_list) and len(node.bases) <= 1)
+        origins = self._inheritance_values(node.bases[0]) if supported and node.bases else ()
         self.local.add(node.name)
         self._bind_target_name(node.name, "local", node)
-        local_class = None
-        if any(isinstance(base, ImportedBase) for base in bases):
-            local_class = self._register_inheritance_class(scope.bindings[node.name], bases)
-        methods = []
-        bases = []
+        definitions = []
+        has_declaration = False
         for item in node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                methods.append(item.name)
-                if local_class is not None:
-                    local_class.methods[item.name] = MethodEffects(item)
+                definitions.append(item)
+            elif isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, ast.Call):
+                has_declaration = True
+        methods = [item.name for item in definitions]
+        local_class = None
+        imported = any(isinstance(base, ImportedBase) for base in origins)
+        if supported and (imported or (not node.bases and has_declaration)):
+            local_class = self._register_inheritance_class(scope.bindings[node.name], origins)
+            local_class.methods = {item.name: MethodEffects(item) for item in definitions}
+        bases = []
         for base_node in node.bases:
             base_symbol = None
             if isinstance(base_node, ast.Name):

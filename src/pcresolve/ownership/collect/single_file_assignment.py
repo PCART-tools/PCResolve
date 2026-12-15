@@ -16,7 +16,7 @@ import ast
 from pcresolve.ownership.ownership_contracts import (
     _has_result_owner_contract, _match_result_item_owner,
 )
-from pcresolve.ownership.scope import SCOPE_MODULE
+from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_MODULE
 from pcresolve.ownership.sources import (
     CallResult, ContainerItem, DerivedResult, InstanceMethod, UnknownSource,
     make_source_set, normalize_source,
@@ -55,6 +55,8 @@ class SingleFileAssignmentMixin:
                           field_target_names=None):
         # Capture imported-call identity before visiting can mutate bindings.
         imported_call = self._imported_call_result_source(node.value)
+        declaration = (self._declared_member(node)
+                       if self.current_scope().kind == SCOPE_CLASS else None)
         pending_targets = list(target_names)
         pending_targets.extend(field_target_names or [])
 
@@ -73,6 +75,8 @@ class SingleFileAssignmentMixin:
         # Visit after tracing the pre-assignment state, then publish the new bindings.
         self.visit(node.value)
         inheritance_value = self._inheritance_assignment_value(node.value)
+        if declaration is not None:
+            inheritance_value = (declaration,), ()
         for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
             self._visit_inheritance_target(target, node.value)
         if isinstance(node, ast.AnnAssign):

@@ -59,7 +59,10 @@ class SingleFileCallCollectionMixin:
         location = self._call_location(node, func_name, parameters)
         self._snapshot_super_base_path(node, base, location)
         self._snapshot_call_assignment(func_name, location)
-        self._snapshot_inheritance_member(node, location)
+        # Chained call records precede the visit that binds their inner receiver.
+        # 链式调用记录早于其内部接收者的求值，待接收者访问后补充证据。
+        if self._inheritance_classes and isinstance(node.func, ast.Attribute):
+            location["_pending_receiver"] = node
         # Classify known Python-owned calls before deferred structured sources.
         # 先处理已知属于 Python 的调用，再处理需要延后解析的结构化来源。
         if direct_name and _is_unshadowed_builtin_call(self, node):
@@ -443,7 +446,9 @@ class SingleFileCallCollectionMixin:
         }
         record.update(location)
         self.api_calls.append(record)
-        self._defer_inheritance_member(record)
+        pending = record.pop("_pending_receiver", None)
+        if pending is not None:
+            self._pending_member_calls[pending] = record
         self._collect_call_site(
             api_string, func_name, parameters, base, location)
 
@@ -1025,8 +1030,9 @@ class SingleFileCallCollectionMixin:
                 "lineno": node.lineno,
                 "col_offset": node.col_offset,
             })
-        self._visit_inheritance_arguments(node, callees)
-        self._inheritance_constructor(node, callees)
+        native = self._native_callable_name(node.func)
+        self._visit_inheritance_arguments(node, callees, native)
+        self._inheritance_constructor(node, callees, native)
 
     ## Visit an Attribute access node and record the top-level origin.
     ## 访问属性节点并记录顶层来源。

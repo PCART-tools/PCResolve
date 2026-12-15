@@ -69,6 +69,7 @@ class SingleFileVisitorFacts:
         '_global_names',
         'call_site_objects',
         'symbol_refs',
+        'member_results',
         'module_scope',
         'scope_stack',
         'module_cg',

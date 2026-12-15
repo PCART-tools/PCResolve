@@ -62,6 +62,20 @@ class Scope:
     parent: object = None
     ## Bindings in this scope.
     bindings: dict = field(default_factory=dict)
+    # The implicit parameter must not shadow instance-attribute facts in ordinary lookup.
+    # 隐式接收者不能在常规名称解析中遮蔽已有的实例属性事实。
+    implicit_receiver: Binding = field(default=None, compare=False, repr=False)
+
+    ## Include the implicit receiver in this scope until an explicit binding replaces it.
+    ## 在本作用域中提供隐式接收者，直至显式绑定替换它。
+    #
+    #  @param name Lexical name to read.
+    #  @return Current binding including the implicit parameter, when present.
+    def receiver_binding(self, name):
+        binding = self.bindings.get(name)
+        if binding is None and self.implicit_receiver and self.implicit_receiver.name == name:
+            return self.implicit_receiver
+        return binding
 
     ## Bind a name in the current scope.
     ## 在当前作用域绑定名称。

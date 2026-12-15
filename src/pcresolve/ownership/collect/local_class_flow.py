@@ -49,7 +49,7 @@ class LocalClassFlowMixin:
             if rebind:
                 path.aliases.pop(name, None)
             if name not in path.original or (rebind and path.track_changes):
-                old = self._inheritance_binding_values(name, scope.bindings.get(name), scope)
+                old = self._inheritance_binding_values(name, scope.receiver_binding(name), scope)
                 if name not in path.original:
                     path.original[name] = old
                 else:
@@ -78,7 +78,7 @@ class LocalClassFlowMixin:
         path = self._inheritance_paths[-1]
         values = {}
         for name, initial in path.original.items():
-            binding = path.scope.bindings.get(name)
+            binding = path.scope.receiver_binding(name)
             current = self._inheritance_binding_values(name, binding, path.scope)
             if include_changes:
                 current = merge_values(path.intermediate.get(name, initial), current)
