@@ -1297,6 +1297,10 @@ class LocalInheritanceMixin:
             if (self._valid_member_receivers((value,), patches)
                     and self._valid_inheritance_origin(value.origin, "__new__", patches)):
                 self.member_results[position] = value.origin.path, not value.typed
+        # Only the visitor uses live inheritance values. Keeping them on module
+        # bindings would copy closure reads and patch histories into every cache clone.
+        for binding in self.module_scope.bindings.values():
+            binding.inheritance_values = None
         self._member_assignments.clear()
         self._pending_member_calls.clear()
         self._inheritance_deferred.clear()

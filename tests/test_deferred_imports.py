@@ -257,16 +257,24 @@ def test_rebound_local_producer_cannot_introduce_a_variable_owner(tmp_path):
     assert refs["value"].top_library in {"unknown", "local"}
 
 
-def test_duplicate_wrapper_invocations_share_a_deferred_read():
+def test_duplicate_wrapper_invocations_share_a_deferred_read(monkeypatch):
     from pcresolve.ownership.collect.single_file import SingleFileAnalyzer
 
     code = "import alpha as api\nimport beta\ndef run0(): api.work()\n"
     for i in range(1, 10):
         code += f"def run{i}(): run{i-1}(); run{i-1}()\n"
     tracer = SingleFileAnalyzer("example")
+    apply_closure = tracer._apply_inheritance_closure
+    module_reads = []
+
+    def observe(closure, actuals):
+        if tracer.current_scope() is tracer.module_scope:
+            module_reads.extend(closure.reads)
+        apply_closure(closure, actuals)
+
+    monkeypatch.setattr(tracer, "_apply_inheritance_closure", observe)
     tracer.visit(ast.parse(code + "api = beta\nrun9()\n"))
-    closure = tracer.module_scope.bindings["run9"].inheritance_values[0]
-    assert len(closure.reads) == 1
+    assert len(module_reads) == 1
     assert list(tracer.invoked_imports.values()) == [("beta.work",)]
 
 

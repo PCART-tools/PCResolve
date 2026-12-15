@@ -46,6 +46,27 @@ def test_reused_visitor_facts_equal_fresh_analysis(fixture):
     assert analyzer._ownership_run.source_facts_reused > 0
 
 
+def test_deferred_reads_do_not_survive_in_module_bindings_or_cached_facts():
+    tree = ast.parse(
+        "import alpha as api\n"
+        "import beta\n"
+        "def run(): api.open()\n"
+        "alias = run\n"
+        "def unused(): api.close()\n"
+        "api = beta\n"
+        "alias()\n"
+    )
+    document = SourceDocument("main.py", tree=tree)
+    collector = SingleFileAnalyzer(module_name="main", file_path="main.py")
+    collector.visit(tree)
+    facts = capture_source_facts(collector, document)
+    clone = clone_source_facts(facts, document)
+    for state in (collector, facts.visitor, clone):
+        assert list(state.invoked_imports.values()) == [("beta.open",)]
+        for name in ("run", "alias", "unused"):
+            assert state.module_scope.bindings[name].inheritance_values is None
+
+
 def test_cached_facts_detach_collector_closures_and_isolate_clone_notifications():
     tree = ast.parse('class Factory:\n def build(self): return 1\n')
     document = SourceDocument('main.py', tree=tree)
