@@ -68,7 +68,8 @@ class DeclaredMemberMixin:
                     self._inheritance_guard_scopes[id(outer)] = outer
                     origin = replace(origin, guarded=True)
                     break
-        return DeclaredMember(key, targets[0].id, origin, typed)
+        declaration = node.value if annotation is None or typed else None
+        return DeclaredMember(key, targets[0].id, origin, typed, declaration=declaration)
 
     ## Confirm a selection only when its annotation independently names the same import.
     ## 只有类型注解独立指向同一导入来源时，才确认所选成员的归属。
@@ -280,8 +281,8 @@ class DeclaredMemberMixin:
                         values = self._annotated_members(values, method.return_type)
                 self._inheritance_expressions[node] = values
 
-    ## Keep a matching same-library declaration as an alternative for opaque calls.
-    ## 对不透明调用，仅将同库的同名声明保留为候选。
+    ## Confirm a selector against both imported paths and the declaration arguments.
+    ## 根据两个完整导入路径和声明参数确认选择方法的返回对象。
     #
     #  @param node External call.
     #  @param attribute Inherited receiver.
@@ -293,9 +294,29 @@ class DeclaredMemberMixin:
             return
         name = _selection_argument(node)
         member = self._class_attribute_value(attribute.receiver, name)
-        if (isinstance(member, DeclaredMember)
-                and member.origin.path.partition(".")[0] == origins[0].path.partition(".")[0]):
-            location["_member_selection"] = node, member
+        if not isinstance(member, DeclaredMember):
+            return
+        selector = origins[0].path + "." + node.func.attr
+        constructor = member.origin.path
+        lookup = self._member_lookups.get((selector, constructor))
+        declaration = member.declaration
+        verified = (
+            lookup is not None and declaration is not None
+            and _selection_argument(node, lookup.parameter) == name
+            and len(declaration.args) <= lookup.max_positional
+            and not any(isinstance(arg, ast.Starred) for arg in declaration.args)
+            and not any(kw.arg in (None, lookup.rename_keyword) for kw in declaration.keywords)
+        )
+        if verified or constructor.partition(".")[0] == selector.partition(".")[0]:
+            # Reuse the constructor read only for the selected return object.
+            # A type on the declaration alone cannot type an opaque return.
+            origin = member.origin
+            if declaration is not None:
+                captured = self._import_calls.get((declaration.lineno, declaration.col_offset))
+                if captured is not None:
+                    origin = replace(origin, read=captured.read)
+            selected = replace(member, origin=origin, typed=verified)
+            location["_member_selection"] = node, selected, origins[0].path
 
     ## Check a selected member independently of the callable used to select it.
     ## 分别验证所选成员及选取它的调用。
@@ -341,24 +362,27 @@ class DeclaredMemberMixin:
         expected = value if value.capture else ClassValue(value.receiver.class_key, construction)
         return (value,) if live == (expected,) else (None,)
 
-    ## Check that a preceding candidate-producing lookup was itself validated.
-    ## 检查产生候选的前置调用是否已经通过验证。
+    ## Validate receivers and retain selector paths for project-level shadow checks.
+    ## 验证接收者并保留选择方法路径，供项目级遮蔽检查使用。
     #
     #  @param receivers Recorded receiver alternatives.
     #  @param patches Visible module-level writes.
-    #  @return Whether all dependencies remain valid.
-    def _valid_member_receivers(self, receivers, patches):
+    #  @return Selector paths, or None if any receiver is invalid.
+    def _member_receiver_dependencies(self, receivers, patches):
+        selectors = ()
         for value in receivers:
             if isinstance(value, InheritedAttribute):
                 base = self._inheritance_classes[value.receiver.class_key].bases[0]
                 if not self._valid_inheritance_origin(base, value.name, patches):
-                    return False
+                    return None
             elif isinstance(value, DeclaredMember):
                 if value.read and not value.read.valid:
-                    return False
+                    return None
                 if value.lookup_index < 0:
                     continue
                 lookup = self._inheritance_deferred[value.lookup_index]
-                if not lookup.get("member_result"):
-                    return False
-        return True
+                selector = lookup.get("member_result")
+                if not selector:
+                    return None
+                selectors += (selector,)
+        return selectors

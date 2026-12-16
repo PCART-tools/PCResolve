@@ -11,7 +11,10 @@
 
 
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from pcresolve.ownership.sources import PythonShape, TupleSource, UnknownSource
 
@@ -24,6 +27,66 @@ class TupleLayout:
     size: int
     same_owner: tuple
     default_only: tuple = ()
+
+
+## A selector returning the declared object registered under a literal key.
+## 按字面量键返回对应声明对象的选择方法契约。
+@dataclass(frozen=True)
+class MemberLookup:
+    selector: str
+    constructor: str
+    parameter: str
+    rename_keyword: str = ""
+    max_positional: int = 0
+
+    ## Require exact import paths and a bounded constructor signature.
+    ## 校验完整导入路径和构造器位置参数上限。
+    #
+    #  @return None.
+    def __post_init__(self):
+        for path in (self.selector, self.constructor):
+            if (not isinstance(path, str) or "." not in path
+                    or not all(part.isidentifier() for part in path.split("."))):
+                raise ValueError("Expected a qualified import path")
+        for name in (self.parameter, self.rename_keyword):
+            if not isinstance(name, str) or (name and not name.isidentifier()):
+                raise ValueError("Expected a keyword name or an empty string")
+        if type(self.max_positional) is not int or self.max_positional < 0:
+            raise ValueError("Expected a nonnegative positional argument limit")
+
+
+_LOOKUPS = ContextVar("pcresolve_member_lookups", default=MappingProxyType({}))
+
+
+## Obtain the fixed contract snapshot for a new project analyzer.
+## 为新建的项目分析器获取固定的契约快照。
+#
+#  @return Read-only mapping of selector and constructor paths to contracts.
+def current_member_lookups():
+    return _LOOKUPS.get()
+
+
+## Scope explicit selector evidence to project analyzers created in this context.
+## 显式选择契约只作用于当前上下文中新建的项目分析器。
+#
+#  @param lookups Iterable of caller-supplied contracts.
+#  @return Context manager restoring the previous contracts on exit.
+@contextmanager
+def member_lookups(lookups):
+    result = {}
+    for lookup in lookups:
+        if not isinstance(lookup, MemberLookup):
+            raise TypeError("Expected a MemberLookup contract")
+        key = lookup.selector, lookup.constructor
+        if key in result:
+            raise ValueError("Duplicate member lookup contract")
+        result[key] = lookup
+    token = _LOOKUPS.set(MappingProxyType(result))
+    try:
+        yield
+    finally:
+        _LOOKUPS.reset(token)
+
 
 # 1.0.5 P1: known conversion targets.  Method calls (to_numpy())
 # change the result type; bare attribute reads (values) also

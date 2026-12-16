@@ -11,6 +11,7 @@ from pcresolve.ownership.scope import Binding, SCOPE_CLASS, SCOPE_FUNCTION, SCOP
 
 _LOOKUP_HOOKS = {"__bases__", "__getattribute__", "__getattr__"}
 _CONSTRUCTION_HOOKS = {"__new__", "__init__", "__setattr__", *_LOOKUP_HOOKS}
+_CONSTRUCTOR_METHODS = ("__new__", "__init__")
 
 
 ## A lexical import root and the paths observed when its enclosing body runs.
@@ -94,6 +95,7 @@ class DeclaredMember:
     lookup_index: int = -1
     read: MemberRead = None
     capture: tuple = field(default=(), compare=False)
+    declaration: ast.Call = field(default=None, compare=False)
 
 
 ## An alias of an object's member dictionary.
@@ -897,6 +899,15 @@ class LocalInheritanceMixin:
         for keyword in node.keywords:
             self.visit(keyword)
             keywords.append(self._inheritance_values(keyword.value))
+        if (record is not None and len(callees) == 1 and isinstance(callees[0], ClassValue)
+                and callees[0].construction is None):
+            # The callee is fixed before argument evaluation, but its hooks can still change.
+            # 实参求值前已经锁定被调用类，求值期间仍可能修改构造方法。
+            bases = self._constructor_origins(callees[0])
+            if bases != (None,):
+                record["function_local_member"] = bases, None
+                record["_inheritance_receiver_values"] = callees
+                self._defer_inheritance_member(record)
         if self._inheritance_classes:
             self._capture_member_expression(node, native, receivers, arguments)
         if native in ("super", "getattr", "vars", "isinstance", "issubclass"):
@@ -1055,13 +1066,33 @@ class LocalInheritanceMixin:
             if scope is not None:
                 self._set_inheritance_values(name, (None,), scope)
 
+    ## Find a unique inherited constructor candidate without attributing the local call.
+    ## 查找唯一的继承构造来源，保留调用自身的本地归属。
+    #
+    #  @param value Class binding observed at the call.
+    #  @return One imported base or a blocker.
+    def _constructor_origins(self, value):
+        if not isinstance(value, ClassValue) or value.construction is not None:
+            return (None,)
+        cls = self._inheritance_classes[value.class_key]
+        if (len(cls.bases) != 1 or not isinstance(cls.bases[0], ImportedBase)
+                or not cls.members.isdisjoint(_CONSTRUCTOR_METHODS)):
+            return (None,)
+        for method in _CONSTRUCTOR_METHODS:
+            if (self._member_was_changed(value, method)
+                    or self._external_member_paths(cls, method) != cls.bases):
+                return (None,)
+        return cls.bases
+
     ## Resolve one callable member from a class or constructed instance.
     ## 根据类或构造实例解析一个可调用成员。
     #
     #  @param value Receiver alternative.
-    #  @param method Called member name.
+    #  @param method Called member name, or None for implicit construction.
     #  @return Candidate paths, None for a blocker, or reserved local/Python markers.
     def _inheritance_member(self, value, method):
+        if method is None:
+            return self._constructor_origins(value)
         if isinstance(value, MethodReference):
             return value.attribute.callable_origins or (None,)
         if isinstance(value, (InheritedAttribute, DeclaredMember)):
@@ -1203,12 +1234,10 @@ class LocalInheritanceMixin:
             return
         selection = record.pop("_member_selection", None)
         if selection is not None:
-            node, field = selection
-            # A type on the declaration does not type the return of an opaque method.
-            # 成员声明的类型不能证明外部方法的返回类型。
-            selected = replace(field, typed=False, lookup_index=len(self._inheritance_deferred))
+            node, field, expected = selection
+            selected = replace(field, lookup_index=len(self._inheritance_deferred))
             self._inheritance_expressions[node] = (selected,)
-            record["_selected_member"] = field.origin
+            record["_selected_member"] = field.origin, expected
         captured = any(self._receiver_capture(value)
                        for value in record["_inheritance_receiver_values"])
         guarded = any(isinstance(base, ImportedBase) and base.guarded
@@ -1258,6 +1287,40 @@ class LocalInheritanceMixin:
             or origin.name in self._inheritance_module_rebinds
             or _may_be_patched(origin.path, method, patches))
 
+    ## Recheck a free module class when no direct invocation was observed.
+    ## 未观察到直接调用时，重新核对模块级自由类名及其构造方法。
+    #
+    #  @param value Captured class binding.
+    #  @return Whether the final module still supports this class and its hooks.
+    def _stable_constructor_binding(self, value):
+        scope_id, name, _ = value.capture
+        if (scope_id != id(self.module_scope) or self._inheritance_module_wildcard
+                or name in self._inheritance_module_rebinds):
+            return False
+        binding = self.module_scope.receiver_binding(name)
+        live = self._inheritance_binding_values(name, binding, self.module_scope)
+        return live == (value,) and self._constructor_origins(value) != (None,)
+
+    ## Require both construction hooks to retain one imported base across invocations.
+    ## 所有已观察调用的两个构造方法都须保留相同的导入基类。
+    #
+    #  @param origins Candidate bases from constructor reads.
+    #  @param patches Visible changes to imports.
+    #  @return Unique imported path or an empty string.
+    def _constructor_base_path(self, origins, patches):
+        if len(origins) != 1 or not isinstance(origins[0], ImportedBase):
+            return ""
+        base = origins[0]
+        paths = set()
+        for method in _CONSTRUCTOR_METHODS:
+            if not self._valid_inheritance_origin(base, method, patches):
+                return ""
+            if base.read and base.read.observed:
+                paths.update(self._observed_paths(base, method))
+            else:
+                paths.add(base.path)
+        return (paths.pop() or "") if len(paths) == 1 else ""
+
     ## Validate guarded imports and strip transient values from call records.
     ## 验证受保护的导入并移除调用记录中的临时值。
     #
@@ -1266,11 +1329,22 @@ class LocalInheritanceMixin:
         patches = self._inheritance_import_patches()
         for record in self._inheritance_deferred:
             origins, method = record.pop("function_local_member")
-            origins = record.pop("_inheritance_invoked", origins)
+            invoked = record.pop("_inheritance_invoked", None)
+            if invoked is not None:
+                origins = invoked
             receivers = record.pop("_inheritance_receiver_values")
             record.pop("_super_parent", None)
-            field = record.pop("_selected_member", None)
-            if not self._valid_member_receivers(receivers, patches):
+            if method is None:
+                if (receivers[0].capture and invoked is None
+                        and not self._stable_constructor_binding(receivers[0])):
+                    continue
+                path = self._constructor_base_path(origins, patches)
+                if path:
+                    record["constructor_base"] = path
+                continue
+            selection = record.pop("_selected_member", None)
+            selectors = self._member_receiver_dependencies(receivers, patches)
+            if selectors is None:
                 continue
             paths = []
             invalid = False
@@ -1290,13 +1364,20 @@ class LocalInheritanceMixin:
                     or "super_base_path" in record
                     or any(isinstance(v, ImportedBase) and v.parent_reads for v in origins)):
                 record["function_local_member"] = tuple(dict.fromkeys(paths)), method
-                if (field is not None and len(paths) == 1 and paths[0]
-                        and self._valid_inheritance_origin(field, "__new__", patches)):
-                    record["member_result"] = True
+                if selectors:
+                    record["member_lookup_paths"] = selectors
+                if selection is not None:
+                    field, expected = selection
+                    if (paths == [expected]
+                            and self._valid_inheritance_origin(field, "__new__", patches)
+                            and (not field.read or not field.read.observed
+                                 or self._observed_paths(field, "__new__") == (field.path,))):
+                        record["member_result"] = expected + "." + method
         for position, value in self._member_assignments.items():
-            if (self._valid_member_receivers((value,), patches)
+            selectors = self._member_receiver_dependencies((value,), patches)
+            if (selectors is not None
                     and self._valid_inheritance_origin(value.origin, "__new__", patches)):
-                self.member_results[position] = value.origin.path, not value.typed
+                self.member_results[position] = value.origin.path, not value.typed, selectors
         # Only the visitor uses live inheritance values. Keeping them on module
         # bindings would copy closure reads and patch histories into every cache clone.
         for binding in self.module_scope.bindings.values():

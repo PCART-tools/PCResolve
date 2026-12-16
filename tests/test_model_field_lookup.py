@@ -3,21 +3,24 @@ from textwrap import dedent, indent
 
 import pytest
 
-from pcresolve import analyze_project
-from pcresolve.ownership.analyzer import ProjectAnalyzer
+from pcresolve import ProjectAnalyzer, analyze_project
+from pcresolve.ownership.ownership_contracts import MemberLookup, member_lookups
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "model_field_lookup"
 GET_FIELD = "django.db.models.Model._meta.get_field"
 FILE_FIELD = "django.db.models.FileField"
+FILE_LOOKUP = MemberLookup(GET_FIELD, FILE_FIELD, "field_name", "name")
+BASE_LOOKUP = "django.db.models.base.Model._meta.get_field"
 
 
-def _analyze(tmp_path, source):
+def _analyze(tmp_path, source, lookups=()):
     (tmp_path / "example.py").write_text(dedent(source), encoding="utf-8")
-    return analyze_project(str(tmp_path))
+    with member_lookups(lookups):
+        return analyze_project(str(tmp_path))
 
 
-def _calls(tmp_path, body, declaration="file = models.FileField()", extra=""):
+def _calls(tmp_path, body, declaration="file = models.FileField()", extra="", lookups=()):
     result = _analyze(tmp_path, (
         "from django.db import models\n"
         f"{extra}\n"
@@ -27,31 +30,37 @@ def _calls(tmp_path, body, declaration="file = models.FileField()", extra=""):
         + "\n"
         + indent(dedent(body), "    ")
         + "\n"
-    ))
+    ), lookups)
     return {call.func_name: call for call in result.all_api_calls}
 
 
 def test_class_instance_chain_and_provenance():
-    analyzer = ProjectAnalyzer(str(FIXTURE), reuse_source_facts=True)
+    unconfigured = analyze_project(str(FIXTURE))
+    for call in unconfigured.all_api_calls:
+        if call.func_name in {"file_field.get_directory_name", "alias.get_filename", "title.clean"}:
+            assert (call.top_library, call.alternatives) == ("unknown", ["django"])
+    lookups = [FILE_LOOKUP, MemberLookup(GET_FIELD, "django.db.models.CharField",
+                                         "field_name", "name")]
+    with member_lookups(lookups):
+        analyzer = ProjectAnalyzer(str(FIXTURE), reuse_source_facts=True)
     result = analyzer.analyze()
     calls = {call.func_name: call for call in result.all_api_calls}
     for name in ("Upload", "instance", "Book"):
         lookup = calls[name + "._meta.get_field"]
         assert (lookup.top_library, lookup.resolved_func) == ("django", GET_FIELD)
-    # The external lookup's implementation is unavailable. A literal member
-    # match supports a candidate without proving the returned object's class.
-    for name in (
-        "file_field.get_directory_name",
-        "alias.get_filename",
-        "title.clean",
-        "Book._meta.get_field('title').to_python",
-    ):
+    expected = {
+        "file_field.get_directory_name": FILE_FIELD,
+        "alias.get_filename": FILE_FIELD,
+        "title.clean": "django.db.models.CharField",
+        "Book._meta.get_field('title').to_python": "django.db.models.CharField",
+    }
+    for name, constructor in expected.items():
         call = calls[name]
-        assert (call.top_library, call.alternatives) == ("unknown", ["django"])
-        assert call.resolved_func == name
+        assert call.top_library == "django"
+        assert call.resolved_func == constructor + "." + name.rsplit(".", 1)[-1]
     refs = {ref.symbol: ref for ref in result.all_symbol_provenance if ref.scope_name == "example"}
     for symbol in ("file_field", "alias", "title"):
-        assert (refs[symbol].top_library, refs[symbol].alternatives) == ("unknown", ["django"])
+        assert refs[symbol].top_library == "django"
     cached = analyzer.analyze()
     assert cached.all_api_calls == result.all_api_calls
     assert cached.all_symbol_provenance == result.all_symbol_provenance
@@ -94,12 +103,17 @@ def test_unproved_field_does_not_inherit_lookup_owner(tmp_path, lookup):
     "file = models.NotAField()",
     "file = models.FileField(name='another_name')",
     "file = models.FileField(**options)",
+    "file = models.ManyToManyField(*options)",
+    "file = models.ManyToManyField('self', 'other')",
 ])
 def test_opaque_lookup_does_not_infer_factory_specific_semantics(tmp_path, declaration):
     calls = _calls(tmp_path, """
         field = Document._meta.get_field("file")
         field.get_filename("x")
-    """, declaration)
+    """, declaration, lookups=[
+        FILE_LOOKUP,
+        MemberLookup(GET_FIELD, "django.db.models.ManyToManyField", "field_name", "name", 1),
+    ])
     assert calls["Document._meta.get_field"].resolved_func == GET_FIELD
     method = calls["field.get_filename"]
     assert method.top_library != "django"
@@ -290,3 +304,124 @@ def test_module_model_instance_metadata_overridden_in_init(tmp_path):
     assert calls["instance._meta.get_field"].top_library != "django"
     assert calls["field.get_filename"].top_library != "django"
     assert calls["Document._meta.get_field"].resolved_func == GET_FIELD
+
+
+@pytest.mark.parametrize("constructor, arguments", [
+    ("django.db.models.fields.files.FileField", "upload_to='uploads/'"),
+    ("django.db.models.fields.CharField", "max_length=12"),
+    ("django.db.models.ManyToManyField", "'self'"),
+    ("django.db.models.fields.related.ManyToManyField", "'self'"),
+    ("django.contrib.postgres.fields.CICharField", "max_length=12"),
+    ("django.contrib.postgres.fields.citext.CICharField", "max_length=12"),
+])
+def test_lookup_preserves_aliased_constructor_path(tmp_path, constructor, arguments):
+    module, _, name = constructor.rpartition(".")
+    result = _analyze(tmp_path, f"""
+        from {module} import {name} as make
+        from django.db.models.base import Model
+        class Doc(Model):
+            item = make({arguments})
+        selected = Doc._meta.get_field("item")
+        selected.check()
+    """, [MemberLookup(BASE_LOOKUP, constructor, "field_name", "name", 1)])
+    call = next(c for c in result.all_api_calls if c.func_name == "selected.check")
+    assert (call.top_library, call.resolved_func) == ("django", constructor + ".check")
+
+
+@pytest.mark.parametrize("selection", [
+    "Document._meta.get_field('file')",
+    "Document._meta.get_field(field_name='file')",
+    "Document()._meta.get_field('file')",
+])
+def test_verified_selection_resolves_declared_constructor(tmp_path, selection):
+    calls = _calls(tmp_path, f"""
+        field = {selection}
+        field.get_directory_name()
+        alias = field
+        alias.get_filename("path")
+    """, "file = models.FileField(upload_to='uploads/')", lookups=[FILE_LOOKUP])
+    for name in ("field.get_directory_name", "alias.get_filename"):
+        call = calls[name]
+        assert call.top_library == "django"
+        assert call.resolved_func == FILE_FIELD + "." + name.split(".")[1]
+        assert call.resolved_chain == [name, call.resolved_func, "django"]
+
+
+@pytest.mark.parametrize("selection", [
+    "Document.registry.get_field('file')",
+    "Document._meta.contains('file')",
+    "Document._meta.get_field(selector='file')",
+])
+def test_unverified_selector_never_proves_a_return_type(tmp_path, selection):
+    calls = _calls(tmp_path, f"field = {selection}\nfield.get_filename('x')",
+                   lookups=[FILE_LOOKUP])
+    assert calls["field.get_filename"].top_library == "unknown"
+
+
+@pytest.mark.parametrize("change", [
+    "base = other.Root", "factory = other.FileField", "factory = models.CharField",
+    "base._meta.get_field = custom", "factory.__new__ = custom",
+])
+def test_selector_requires_live_imports_at_class_creation(tmp_path, change):
+    result = _analyze(tmp_path, f"""
+        from django.db import models
+        import other
+        base = models.Model
+        factory = models.FileField
+        def run():
+            class Document(base):
+                file = factory()
+            field = Document._meta.get_field("file")
+            field.get_filename("x")
+        {change}
+        run()
+    """, [FILE_LOOKUP])
+    call = next(c for c in result.all_api_calls if c.func_name == "field.get_filename")
+    assert call.resolved_func != FILE_FIELD + ".get_filename"
+
+
+def test_later_rebinding_does_not_discard_verified_selection(tmp_path):
+    result = _analyze(tmp_path, """
+        from django.db import models
+        import other
+        def run():
+            class Document(models.Model):
+                file = models.FileField()
+            value = Document._meta.get_field("file")
+            value.get_filename("x")
+        run()
+        models = other
+    """, [FILE_LOOKUP])
+    call = next(c for c in result.all_api_calls if c.func_name == "value.get_filename")
+    assert call.resolved_func == FILE_FIELD + ".get_filename"
+    ref = next(r for r in result.all_symbol_provenance if r.symbol == "value")
+    assert ref.top_library == "django"
+
+
+def test_cached_selector_rechecks_local_base_module(tmp_path):
+    consumer = tmp_path / "example.py"
+    consumer.write_text(dedent("""
+        from django.db.models.base import Model
+        from django.db import models
+        class Doc(Model):
+            file = models.FileField()
+        selected = Doc._meta.get_field("file")
+        selected.open()
+    """), encoding="utf-8")
+    contract = MemberLookup(BASE_LOOKUP, FILE_FIELD, "field_name", "name")
+    with member_lookups([contract]):
+        analyzer = ProjectAnalyzer(str(tmp_path), reuse_source_facts=True)
+    before = analyzer.analyze()
+    calls = {c.func_name: c for c in before.all_api_calls}
+    assert calls["selected.open"].top_library == "django"
+    cached = analyzer._source_fact_cache[str(consumer)]
+    local = tmp_path / "django/db/models/base.py"
+    local.parent.mkdir(parents=True)
+    local.write_text("class Model: pass\n", encoding="utf-8")
+    after = analyzer.analyze()
+    assert analyzer._source_fact_cache[str(consumer)] is cached
+    calls = {c.func_name: c for c in after.all_api_calls}
+    selected = next(ref for ref in after.all_symbol_provenance if ref.symbol == "selected")
+    for item in (calls["Doc._meta.get_field"], calls["selected.open"], selected):
+        assert item.top_library != "django"
+        assert "django" not in item.alternatives

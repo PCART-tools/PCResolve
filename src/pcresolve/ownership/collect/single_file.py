@@ -81,6 +81,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
     #  @return None; per-file facts, lexical scopes, and caches are initialized.
     def __init__(self, module_name=None, is_package=False, file_path="", analysis_budget=None):
         self._analysis_budget = analysis_budget
+        self._member_lookups = {}
         self.module_name = module_name
         self.is_package = is_package
         self._file_path = file_path

@@ -155,6 +155,10 @@ class ProjectCallClassificationMixin:
             ]
         for module, tracer in module_tracers.items():
             for record in self.all_calls.get(module, []):
+                base = record.get("constructor_base")
+                if base and (record["top"] != "local" or base.partition(".")[0] == "builtins"
+                             or self._local_import_path(base, module, record["file_path"])):
+                    record.pop("constructor_base")
                 record["resolved_func"] = self._resolve_func_name(
                     record, module, tracer)
         self._call_searched_global = None
@@ -219,6 +223,10 @@ class ProjectCallClassificationMixin:
         member = call_detail.get("function_local_member")
         if member is None:
             return None
+        filename = call_detail.get("file_path", "")
+        for selector in call_detail.get("member_lookup_paths", ()):
+            if self._local_import_path(selector, module, filename):
+                return None
         paths, method = member
         owners = []
         for path in paths:
@@ -234,7 +242,7 @@ class ProjectCallClassificationMixin:
             parts = path.split(".")
             # A dotted filename alone cannot provide an importable package hierarchy.
             # 文件名中的点号不能证明存在对应的包层级。
-            if self._local_import_path(path, module, call_detail.get("file_path", "")):
+            if self._local_import_path(path, module, filename):
                 if len(paths) == 1:
                     return None
                 owners.append("unknown")

@@ -127,6 +127,43 @@ unchanged files across repeated runs. It is disabled by default and does not
 reuse completed cross-file semantic results. See [Architecture](architecture.md)
 for cache invalidation and resource-check details.
 
+### Member lookup contracts
+
+When a dependency documents a lookup that returns the object registered under
+a class member's name, a caller can supply that fact for a project analysis.
+The default contract set is empty. For example, assume a library defines
+`kit.Base.catalog.pick` to return the object declared by `parts.Widget`.
+
+```python
+from pcresolve import analyze_project
+from pcresolve.ownership.ownership_contracts import MemberLookup, member_lookups
+
+rule = MemberLookup(
+    selector="kit.Base.catalog.pick",
+    constructor="parts.Widget",
+    parameter="key",
+    rename_keyword="alias",
+    max_positional=0,
+)
+with member_lookups([rule]):
+    result = analyze_project("project")
+```
+
+For a subclass declaring `item = parts.Widget()`, the contract supports
+`Box.catalog.pick(key="item").start()` as `parts.Widget.start`. The selector
+must receive one literal string, either positionally or by the configured
+parameter name. Use an empty parameter for a positional-only selector.
+The declaration must have at most `max_positional` positional arguments and
+no argument unpacking or `rename_keyword`. An empty rename keyword means
+the contract asserts that no keyword changes the registration name.
+Project-local imports shadowing either path block this evidence.
+
+The context replaces the active contracts and restores them on exit.
+Each `ProjectAnalyzer` snapshots the contracts at creation, including when
+`analyze_project` creates it. Reusing that analyzer preserves the same rules
+across cache hits and misses. Create a new analyzer for different rules.
+Consumers caching complete results must also separate results by contract set.
+
 ### Experimental value-flow contract
 
 Experimental value-flow `calls[*].effects` can additionally contain
@@ -424,6 +461,15 @@ guaranteed precise resolution:
   A local override or a visible write can block that member's inherited path.
   Replacing a method after selecting it leaves a saved bound method intact.
   Conflicting receiver bindings can yield `unknown` with candidate libraries.
+- **Local subclass construction** retains the local class as the primary owner.
+  In Python project results, `ApiCall.constructor_base` records the import path
+  of a single external ancestor when both `__new__` and `__init__` are inherited
+  through the same file's local classes. It is empty when the evidence is
+  missing or ambiguous. Local overrides, observed changes to either hook,
+  multiple inheritance, class decorators and explicit metaclasses block this
+  inference. The path identifies a candidate for inherited construction.
+  It does not prove which external methods ran or create an extra API call.
+  Schema 1.0 JSON views omit this Python-only field.
 - **Tuple and list elements** can have different owners. Unpacking a literal
   uses each element's source in evaluation order. For an imported callable
   with a verified tuple layout, a fixed index or unpacking position can supply
@@ -449,6 +495,8 @@ guaranteed precise resolution:
   the receiving assignment can confirm a selection when it resolves to the
   same imported symbol as the declaration's constructor. A simple local
   accessor's return annotation can provide the same evidence.
+  An explicit [member lookup contract](#member-lookup-contracts) can also
+  supply the missing return semantics.
 - **Zero-argument `super()` methods** use the lexical base binding for both
   the owner and the display path. A direct external base can produce a path
   such as `tensorflow.keras.layers.Layer.get_config`. Through a local parent,

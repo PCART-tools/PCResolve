@@ -53,6 +53,9 @@ class ApiCall:
     alternatives: list = field(default_factory=list)
     ## Decorator provenance evidence (library names from decorators).
     decorated_by: list = field(default_factory=list)
+    ## Imported base for an unoverridden local construction, when supported.
+    ## 本地类未覆盖构造方法时可确认的导入基类，仅供 Python 调用方查询。
+    constructor_base: str = field(default="", init=False)
 
 
 ## Trace chain for a single symbol.

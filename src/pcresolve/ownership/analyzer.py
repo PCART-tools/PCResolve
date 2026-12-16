@@ -35,6 +35,7 @@ from pcresolve.ownership.sources import (
 from pcresolve.frontend.source_snapshot import SourceStore, OWNERSHIP_SOURCE
 from pcresolve.ownership.ownership_model import OwnershipProofBudget, OwnershipRun, ProjectSnapshot
 from pcresolve.ownership.classification import ClassificationPipeline
+from pcresolve.ownership.ownership_contracts import current_member_lookups
 from pcresolve.ownership.decorator_provenance import build_decorator_index, lookup_decorated_by
 from pcresolve.ownership.library_usage import build_library_usage
 from pcresolve.ownership.source_resolution import SourceSetResolver
@@ -120,7 +121,7 @@ def _is_import_origin(tracer, symbol):
 #  @param deco_by Decorator evidence index.
 #  @return ApiCall object.
 def _make_api_call(c, deco_by):
-    return ApiCall(
+    call = ApiCall(
         expression=c['api'],
         top_library=c['top'],
         base_symbol=source_display(c.get('base', '')),
@@ -142,6 +143,9 @@ def _make_api_call(c, deco_by):
             c.get('func_name', ''),
             c.get('scope_name', ''), deco_by),
     )
+    if "constructor_base" in c:
+        call.constructor_base = c["constructor_base"]
+    return call
 
 
 ## Cross-file project analyzer that traces all API calls to their origins.
@@ -169,6 +173,7 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
     #  @param reuse_source_facts Opt-in pristine per-file visitor fact cache.
     #  @return None; project state and the cross-file resolution pipeline are initialized.
     def __init__(self, project_root, analysis_limits=None, reuse_source_facts=False):
+        self._member_lookups = current_member_lookups()
         self.reuse_source_facts = reuse_source_facts
         self._source_fact_cache = {}
         self.analysis_limits = analysis_limits
@@ -527,6 +532,7 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
             else:
                 tracer = SingleFileAnalyzer(module_name=module, is_package=package,
                     file_path=file_path, analysis_budget=budget)
+                tracer._member_lookups = self._member_lookups
                 tracer.visit(document.tree)
                 if self.reuse_source_facts:
                     pristine = capture_source_facts(tracer, document, budget)
@@ -678,9 +684,10 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
                 source = ref.source
                 candidate = False
                 if member:
-                    path, candidate = member
+                    path, candidate, selectors = member
                     parts = path.split(".")
-                    if any(self.is_local(".".join(parts[:i])) for i in range(1, len(parts) + 1)):
+                    if any(self._local_import_path(p, module, file_path or "")
+                           for p in (path, *selectors)):
                         member = None
                         candidate = False
                     else:
