@@ -7,25 +7,26 @@ from dataclasses import replace
 
 from pcresolve.ownership.collect.local_class_facts import (
     BuiltinValue, ClassValue, DeclaredMember, ImportedBase, InheritedAttribute,
-    MemberNamespace, MemberRead, ParentRead, _LOOKUP_HOOKS, _literal_name, _may_be_patched,
+    MemberNamespace, MemberRead, ParentRead, SelectorKey, _LOOKUP_HOOKS, _literal_name,
+    _may_be_patched,
 )
-from pcresolve.ownership.ownership_contracts import _match_result_owner
+from pcresolve.ownership.ownership_contracts import _match_result_owner, _result_tuple_fields
 from pcresolve.ownership.scope import SCOPE_FUNCTION
 
 
-## Bind one literal selector argument without guessing positional or keyword names.
-## 按形参绑定单个字面量选择参数。
+## Bind a single selector argument by position or keyword.
+## 按位置或关键字绑定单个选择参数。
 #
 #  @param node Call expression.
 #  @param parameter Allowed keyword, None for an opaque signature.
-#  @return Selected name, or None for an unsupported argument list.
+#  @return Argument expression or None for an unsupported argument list.
 def _selection_argument(node, parameter=None):
     if len(node.args) == 1 and not node.keywords:
-        return _literal_name(node.args[0])
+        return node.args[0]
     if not node.args and len(node.keywords) == 1:
         keyword = node.keywords[0]
         if keyword.arg and (parameter is None or keyword.arg == parameter):
-            return _literal_name(keyword.value)
+            return keyword.value
     return None
 
 
@@ -52,7 +53,9 @@ class DeclaredMemberMixin:
             return None
         origin = origins[0]
         prefix, _, called = origin.path.rpartition(".")
-        if (not prefix or prefix == "builtins" or _match_result_owner(prefix, called)
+        if (not prefix or prefix == "builtins"
+                or _match_result_owner(prefix, called, origin.path)
+                or _result_tuple_fields(origin.path, True, self._tuple_layouts)
                 or _may_be_patched(origin.path, "__new__", self._inheritance_import_patches())):
             return None
         # A call alone cannot distinguish a constructor from an arbitrary factory.
@@ -245,7 +248,7 @@ class DeclaredMemberMixin:
         fixed, parameter = method.selector
         if fixed:
             return fixed if not node.args and not node.keywords else None
-        return _selection_argument(node, parameter)
+        return _literal_name(_selection_argument(node, parameter))
 
     ## Publish a member read for a builtin selector or a verified local accessor.
     ## 记录通过内置操作或已验证的本地方法读取的成员。
@@ -287,22 +290,28 @@ class DeclaredMemberMixin:
     #  @param node External call.
     #  @param attribute Inherited receiver.
     #  @param origins Candidate callable origins.
+    #  @param method Attribute name captured before any callable aliasing.
     #  @param location Call record metadata.
     #  @return None.
-    def _capture_member_candidate(self, node, attribute, origins, location):
+    def _capture_member_candidate(self, node, attribute, origins, method, location):
         if len(origins) != 1 or not isinstance(origins[0], ImportedBase):
             return
-        name = _selection_argument(node)
-        member = self._class_attribute_value(attribute.receiver, name)
+        argument = _selection_argument(node)
+        if not isinstance(argument, (ast.Name, ast.Constant)):
+            return
+        keys = self._inheritance_values(argument)
+        if len(keys) != 1 or not isinstance(keys[0], SelectorKey):
+            return
+        member = self._class_attribute_value(attribute.receiver, keys[0].name)
         if not isinstance(member, DeclaredMember):
             return
-        selector = origins[0].path + "." + node.func.attr
+        selector = origins[0].path + "." + method
         constructor = member.origin.path
         lookup = self._member_lookups.get((selector, constructor))
         declaration = member.declaration
         verified = (
             lookup is not None and declaration is not None
-            and _selection_argument(node, lookup.parameter) == name
+            and _selection_argument(node, lookup.parameter) is argument
             and len(declaration.args) <= lookup.max_positional
             and not any(isinstance(arg, ast.Starred) for arg in declaration.args)
             and not any(kw.arg in (None, lookup.rename_keyword) for kw in declaration.keywords)
@@ -317,6 +326,9 @@ class DeclaredMemberMixin:
                     origin = replace(origin, read=captured.read)
             selected = replace(member, origin=origin, typed=verified)
             location["_member_selection"] = node, selected, origins[0].path
+            if isinstance(argument, ast.Name):
+                location["_selection_key"] = keys[0]
+                location["_selection_name"] = argument.id
 
     ## Check a selected member independently of the callable used to select it.
     ## 分别验证所选成员及选取它的调用。

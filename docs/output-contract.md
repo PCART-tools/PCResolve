@@ -151,8 +151,14 @@ with member_lookups([rule]):
 
 For a subclass declaring `item = parts.Widget()`, the contract supports
 `Box.catalog.pick(key="item").start()` as `parts.Widget.start`. The selector
-must receive one literal string, either positionally or by the configured
+must receive one known string, either positionally or by the configured
 parameter name. Use an empty parameter for a positional-only selector.
+The selector and the key may both be saved in variables. For example,
+`pick = Box.catalog.pick` and `name = "item"` allow `pick(name).start()`
+to use the same evidence. Branches must agree on the binding. A changed
+or dynamic key cannot confirm a selection. Without a contract or independent
+type evidence, a matching declaration from the same library can supply an
+`alternatives` entry while the primary owner remains `unknown`.
 The declaration must have at most `max_positional` positional arguments and
 no argument unpacking or `rename_keyword`. An empty rename keyword means
 the contract asserts that no keyword changes the registration name.
@@ -163,6 +169,33 @@ Each `ProjectAnalyzer` snapshots the contracts at creation, including when
 `analyze_project` creates it. Reusing that analyzer preserves the same rules
 across cache hits and misses. Create a new analyzer for different rules.
 Consumers caching complete results must also separate results by contract set.
+
+### Imported function results and tuple layouts
+
+Function contracts match the full imported callable path, including through
+an alias. Receiver method contracts are tracked separately. For example,
+`matplotlib.pyplot.subplots()` returns a Python tuple. An instance method
+called `subplots` does not inherit that contract.
+
+Callers can supply positional evidence for an imported function returning
+a fixed-size tuple. For a factory whose first element always belongs to the
+factory's library and whose second element does so only with no arguments,
+use the following configuration.
+
+```python
+from pcresolve import analyze_project
+from pcresolve.ownership.ownership_contracts import TupleLayout, tuple_layouts
+
+layout = TupleLayout("kit.service.make", size=2, same_owner=(0,), default_only=(1,))
+with tuple_layouts([layout]):
+    result = analyze_project("project")
+```
+
+Positions are zero-based, distinct and in range. Unspecified positions
+remain unknown. An explicit argument disables all `default_only` positions.
+Each analyzer snapshots the active layouts at creation. A supplied layout
+overrides the built-in layout for the same path. Exiting the context restores
+the previous configuration.
 
 ### Experimental value-flow contract
 
@@ -487,9 +520,9 @@ guaranteed precise resolution:
   invalidates the corresponding read.
   For an inherited class attribute, `Box.catalog.find("part")` can resolve
   through the base import as `kit.Base.catalog.find`. For an instance, the
-  same inference requires the literal to match a declaration from the same
+  same inference requires the known key to match a declaration from the same
   library, since an instance attribute may hold an unrelated object.
-  The literal alone cannot prove which object the external method returns.
+  The key alone cannot prove which object the external method returns.
   A matching declaration can supply `kit` in `alternatives` while the
   returned object's primary owner remains `unknown`. A type annotation on
   the receiving assignment can confirm a selection when it resolves to the

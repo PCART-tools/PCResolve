@@ -104,20 +104,20 @@ def test_class_creation_uses_the_live_base(tmp_path, timeline, owner):
     ("alias.split = replacement; run()", "unknown", "unknown"),
     ("api = other; run()", "vendor", "vendor"),
 ])
-def test_tuple_layout_belongs_to_the_invoked_path(tmp_path, monkeypatch, timeline, factory,
+def test_tuple_layout_belongs_to_the_invoked_path(tmp_path, timeline, factory,
                                                  element):
     layout = contracts.TupleLayout("vendor.service.split", size=2, same_owner=(0, 1))
-    monkeypatch.setitem(contracts._RESULT_OWNER_CONTRACTS, ("vendor", "split"), ("python", layout))
-    calls, refs = _analyze(tmp_path, """
-        import vendor.service as api
-        import other
-        alias = api
-        def run():
-            left, right = alias.split()
-            item = alias.split()[-1]
-            left.open()
-            item.close()
-    """, timeline)
+    with contracts.tuple_layouts([layout]):
+        calls, refs = _analyze(tmp_path, """
+            import vendor.service as api
+            import other
+            alias = api
+            def run():
+                left, right = alias.split()
+                item = alias.split()[-1]
+                left.open()
+                item.close()
+        """, timeline)
     path = {"vendor": "vendor.service.split", "other": "other.split"}.get(factory)
     _check(calls["alias.split"], factory, path or "alias.split")
     for name in ("left.open", "item.close"):

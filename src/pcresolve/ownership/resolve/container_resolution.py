@@ -625,7 +625,7 @@ class ContainerResolutionMixin:
             owner = "unknown"
             tracer = tracers.get(a.source_module or module)
             if (tracer is not None and isinstance(path, str)
-                    and (a.call_lineno, a.call_col_offset) not in tracer.invalid_tuple_calls):
+                    and (a.call_lineno, a.call_col_offset) not in tracer.invalid_result_calls):
                 parts = path.split(".")
                 if not any(self.is_local(".".join(parts[:i])) for i in range(1, len(parts) + 1)):
                     owner = parts[0]

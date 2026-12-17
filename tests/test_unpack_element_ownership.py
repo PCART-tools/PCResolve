@@ -40,6 +40,64 @@ def test_unpack_and_index_separate_items_from_container(tmp_path, assignment):
     assert calls["charts.subplots().count"].top_library == "python"
 
 
+@pytest.mark.parametrize("factory", ["ui.figure()", "Figure()"])
+def test_same_named_instance_method_is_not_a_module_tuple_factory(tmp_path, factory):
+    calls, _ = _analyze(tmp_path, f"""
+        import matplotlib.pyplot as ui
+        from matplotlib.figure import Figure
+        chart = {factory}
+        ax = chart.subplots()
+        ax.plot()
+        chart.subplots().scatter()
+        ui.subplots().count(None)
+    """)
+    assert calls["ax.plot"].top_library == "matplotlib"
+    assert calls["chart.subplots().scatter"].top_library == "matplotlib"
+    assert calls["ui.subplots().count"].top_library == "python"
+
+
+def test_external_tuple_layout_is_scoped_by_path_and_analyzer(tmp_path):
+    from pcresolve import ProjectAnalyzer
+    from pcresolve.ownership.ownership_contracts import TupleLayout, tuple_layouts
+
+    (tmp_path / "example.py").write_text(dedent("""
+        import kit.io as api
+        from kit.io import fetch as get
+        import kit.view as view
+        first, second = api.fetch()
+        first.draw()
+        second.draw()
+        get().count(None)
+        a, b = get(options)
+        b.draw()
+        other = view.fetch()
+        other.run()
+    """), encoding="utf8")
+    rule = TupleLayout("kit.io.fetch", 2, (0,), (1,))
+    with tuple_layouts([rule]):
+        analyzer = ProjectAnalyzer(str(tmp_path), reuse_source_facts=True)
+    for _ in range(2):
+        calls = {c.func_name: c for c in analyzer.analyze().all_api_calls}
+        assert calls["first.draw"].top_library == calls["second.draw"].top_library == "kit"
+        assert calls["get().count"].top_library == "python"
+        assert calls["b.draw"].top_library == "unknown"
+        assert calls["other.run"].top_library == "kit"
+    plain = {c.func_name: c for c in analyze_project(str(tmp_path)).all_api_calls}
+    assert plain["get().count"].top_library != "python"
+
+
+def test_tuple_layout_validation():
+    from pcresolve.ownership.ownership_contracts import TupleLayout, tuple_layouts
+
+    for args in [("create", 1, (0,)), ("kit.create", 1, (1,)), ("kit.create", 2, (0,), (0,))]:
+        with pytest.raises(ValueError):
+            TupleLayout(*args)
+    rule = TupleLayout("kit.create", 2, (0,))
+    with pytest.raises(ValueError):
+        with tuple_layouts([rule, rule]):
+            pytest.fail("duplicate accepted")
+
+
 @pytest.mark.parametrize("args", ["2, 3", "squeeze=False", "**options", "*args", "rows"])
 def test_variable_layout_does_not_assume_uniform_elements(tmp_path, args):
     calls, _ = _analyze(tmp_path, f"""
@@ -98,25 +156,25 @@ def test_local_return_keeps_ordered_element_sources(tmp_path):
 @pytest.mark.parametrize("name, factory", [
     ("alpha_io", "acquire"), ("industrial", "start_session"),
 ])
-def test_tuple_contract_is_positional_and_import_bound(tmp_path, monkeypatch, name, factory):
+def test_tuple_contract_is_positional_and_import_bound(tmp_path, name, factory):
     from pcresolve.ownership import ownership_contracts as contracts
 
     path = f"{name}.service.{factory}"
     layout = contracts.TupleLayout(path, size=3, same_owner=(1,), default_only=(2,))
-    monkeypatch.setitem(contracts._RESULT_OWNER_CONTRACTS, (name, factory), ("python", layout))
-    calls, _ = _analyze(tmp_path, f"""
-        from {name}.service import {factory} as prepare
-        def run():
-            a, b, c = prepare()
-            a.start()
-            b.start()
-            c.start()
-            alias = prepare
-            first, middle, last = alias(options)
-            first.start()
-            middle.start()
-            last.start()
-    """)
+    with contracts.tuple_layouts([layout]):
+        calls, _ = _analyze(tmp_path, f"""
+            from {name}.service import {factory} as prepare
+            def run():
+                a, b, c = prepare()
+                a.start()
+                b.start()
+                c.start()
+                alias = prepare
+                first, middle, last = alias(options)
+                first.start()
+                middle.start()
+                last.start()
+        """)
     for receiver in ("b", "c", "middle"):
         assert calls[receiver + ".start"].top_library == name
     for receiver in ("a", "first", "last"):

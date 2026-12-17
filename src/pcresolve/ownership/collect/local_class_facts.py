@@ -64,6 +64,17 @@ class InheritedAttribute:
 @dataclass(frozen=True)
 class MethodReference:
     attribute: InheritedAttribute
+    method: str = ""
+    origins: tuple = ()
+    capture: tuple = field(default=(), compare=False)
+
+
+## String value carried by a lexical binding, including a deferred free read.
+## 词法绑定携带的字符串值，包含延迟求值的自由变量读取。
+@dataclass(frozen=True)
+class SelectorKey:
+    name: str
+    capture: tuple = ()
 
 
 ## One deferred read of a class member, checked at each known invocation.
@@ -467,7 +478,8 @@ class LocalInheritanceMixin:
         for value in values:
             if isinstance(value, ClassValue):
                 value = replace(value, capture=(id(scope), name, value.construction))
-            elif isinstance(value, (InheritedAttribute, DeclaredMember)):
+            elif isinstance(value, (InheritedAttribute, DeclaredMember, MethodReference,
+                                    SelectorKey)):
                 value = replace(value, capture=(id(scope), name, None))
             captured.append(value)
         return tuple(captured)
@@ -498,6 +510,8 @@ class LocalInheritanceMixin:
     #  @param node Source expression.
     #  @return Candidate values without executing source code.
     def _inheritance_values(self, node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return (SelectorKey(node.value),)
         if isinstance(node, ast.Name):
             return self._inheritance_name_values(node.id)
         if isinstance(node, ast.Attribute):
@@ -698,6 +712,14 @@ class LocalInheritanceMixin:
         values = self._inheritance_values(value)
         if len(values) == 1 and isinstance(values[0], ImportedBase):
             values = (self._defer_import(value, values[0]),)
+        elif (values == (None,) and isinstance(value, ast.Attribute)
+              and self._inheritance_classes):
+            receivers = self._inheritance_values(value.value)
+            if len(receivers) == 1 and isinstance(receivers[0], InheritedAttribute):
+                attribute = receivers[0]
+                origins = self._member_origins(attribute, value.attr)
+                if len(origins) == 1 and isinstance(origins[0], ImportedBase):
+                    values = (MethodReference(attribute, value.attr, origins),)
         return values, self._inheritance_elements.get(value, ())
 
     ## Bind a visited assignment target to the captured RHS identity.
@@ -948,6 +970,16 @@ class LocalInheritanceMixin:
     #  @return None.
     def _resolve_inheritance_read(self, record, bindings):
         original, method = record["function_local_member"]
+        selection = record.get("_selected_member")
+        if selection:
+            member, _ = selection
+            if self._member_was_changed(ClassValue(member.class_key), member.name):
+                record.pop("_selected_member", None)
+        key = record.get("_selection_key")
+        if key and key.capture:
+            scope_id, name, _ = key.capture
+            if bindings(scope_id, name) != (SelectorKey(key.name),):
+                record.pop("_selected_member", None)
         origins = []
         if "super_base_path" in record:
             # The base expression runs in the enclosing function, before its later effects.
@@ -968,7 +1000,10 @@ class LocalInheritanceMixin:
                         value = None
                 origins.append(None if changed else value)
         for receiver in record["_inheritance_receiver_values"]:
-            if isinstance(receiver, MethodReference):
+            if isinstance(receiver, MethodReference) and receiver.capture:
+                scope_id, name, _ = receiver.capture
+                values = (receiver,) if bindings(scope_id, name) == (receiver,) else (None,)
+            elif isinstance(receiver, MethodReference):
                 attribute = receiver.attribute
                 live = self._live_member_receiver(attribute, bindings)
                 valid = live == (attribute,)
@@ -1044,8 +1079,10 @@ class LocalInheritanceMixin:
             # 转调函数定义时，不能提前固定其外层函数的自由变量。
             if self._inheritance_bodies:
                 caller = self._inheritance_bodies[-1]
-                captures = (self._receiver_capture(value)
-                            for value in record["_inheritance_receiver_values"])
+                captures = [self._receiver_capture(value)
+                            for value in record["_inheritance_receiver_values"]]
+                if record.get("_selection_key"):
+                    captures.append(record["_selection_key"].capture)
                 if any(item and item[0] in scopes
                        and item[0] not in (callee.scope_id, id(caller.scope))
                        for item in captures):
@@ -1094,7 +1131,7 @@ class LocalInheritanceMixin:
         if method is None:
             return self._constructor_origins(value)
         if isinstance(value, MethodReference):
-            return value.attribute.callable_origins or (None,)
+            return value.origins or value.attribute.callable_origins or (None,)
         if isinstance(value, (InheritedAttribute, DeclaredMember)):
             return self._member_origins(value, method)
         if isinstance(value, BuiltinValue):
@@ -1151,7 +1188,7 @@ class LocalInheritanceMixin:
     #  @return None.
     def _snapshot_inheritance_member(self, node, location):
         if isinstance(node.func, ast.Name):
-            self._snapshot_method_reference(node.func, location)
+            self._snapshot_method_reference(node, location)
             return
         if not self._inheritance_classes or not isinstance(node.func, ast.Attribute):
             return
@@ -1178,7 +1215,7 @@ class LocalInheritanceMixin:
         origins = tuple(dict.fromkeys(
             path for value in values for path in self._inheritance_member(value, method)))
         if len(values) == 1 and isinstance(values[0], InheritedAttribute):
-            self._capture_member_candidate(node, values[0], origins, location)
+            self._capture_member_candidate(node, values[0], origins, method, location)
         # An instance attribute may store an unrelated object initialized by a base.
         # 实例属性可能存放基类初始化的其他对象，需有与声明对应的选择证据。
         if "_member_selection" not in location and any(
@@ -1191,11 +1228,18 @@ class LocalInheritanceMixin:
     ## Recover a previously selected callable using the binding at the invocation.
     ## 依据调用处的绑定还原先前取出的可调用成员。
     #
-    #  @param func Direct callee name.
+    #  @param node Call through a direct name.
     #  @param location Internal call metadata.
     #  @return None.
-    def _snapshot_method_reference(self, func, location):
-        values = self._inheritance_name_values(func.id)
+    def _snapshot_method_reference(self, node, location):
+        values = self._inheritance_name_values(node.func.id)
+        if len(values) == 1 and isinstance(values[0], MethodReference):
+            ref = values[0]
+            self._capture_member_candidate(node, ref.attribute, ref.origins, ref.method, location)
+            if "_member_selection" in location:
+                location["function_local_member"] = ref.origins, ref.method
+                location["_inheritance_receiver_values"] = values
+            return
         methods = {v.name for v in values if isinstance(v, InheritedAttribute)}
         if len(methods) != 1:
             return
@@ -1214,6 +1258,8 @@ class LocalInheritanceMixin:
     #  @return Capture details or an empty tuple.
     def _receiver_capture(self, value):
         if isinstance(value, MethodReference):
+            if value.capture:
+                return value.capture
             value = value.attribute
         if isinstance(value, InheritedAttribute):
             return value.capture or value.receiver.capture
@@ -1237,7 +1283,7 @@ class LocalInheritanceMixin:
             node, field, expected = selection
             selected = replace(field, lookup_index=len(self._inheritance_deferred))
             self._inheritance_expressions[node] = (selected,)
-            record["_selected_member"] = field.origin, expected
+            record["_selected_member"] = field, expected
         captured = any(self._receiver_capture(value)
                        for value in record["_inheritance_receiver_values"])
         guarded = any(isinstance(base, ImportedBase) and base.guarded
@@ -1249,7 +1295,8 @@ class LocalInheritanceMixin:
             if len(self._inheritance_bodies) >= 2 and any(
                     isinstance(base, ImportedBase) and base.guarded for base in evidence[0]):
                 self._inheritance_bodies[-2].reads.append(len(self._inheritance_deferred))
-        elif (captured or guarded) and self._inheritance_bodies:
+        elif self._inheritance_bodies and (captured or guarded or (
+                record.get("_selection_key") and record["_selection_key"].capture)):
             self._inheritance_bodies[-1].reads.append(len(self._inheritance_deferred))
         for path in self._inheritance_paths:
             if path.track_changes and path.scope is self.current_scope():
@@ -1287,19 +1334,19 @@ class LocalInheritanceMixin:
             or origin.name in self._inheritance_module_rebinds
             or _may_be_patched(origin.path, method, patches))
 
-    ## Recheck a free module class when no direct invocation was observed.
-    ## 未观察到直接调用时，重新核对模块级自由类名及其构造方法。
+    ## Recheck a free name when no direct invocation was observed.
+    ## 未观察到直接调用时，重新核对模块级自由变量。
     #
-    #  @param value Captured class binding.
-    #  @return Whether the final module still supports this class and its hooks.
-    def _stable_constructor_binding(self, value):
+    #  @param value Captured binding.
+    #  @return Whether the final module still supplies the expected value.
+    def _stable_module_binding(self, value):
         scope_id, name, _ = value.capture
         if (scope_id != id(self.module_scope) or self._inheritance_module_wildcard
                 or name in self._inheritance_module_rebinds):
             return False
         binding = self.module_scope.receiver_binding(name)
         live = self._inheritance_binding_values(name, binding, self.module_scope)
-        return live == (value,) and self._constructor_origins(value) != (None,)
+        return live == (replace(value, capture=()),)
 
     ## Require both construction hooks to retain one imported base across invocations.
     ## 所有已观察调用的两个构造方法都须保留相同的导入基类。
@@ -1336,13 +1383,26 @@ class LocalInheritanceMixin:
             record.pop("_super_parent", None)
             if method is None:
                 if (receivers[0].capture and invoked is None
-                        and not self._stable_constructor_binding(receivers[0])):
+                        and (not self._stable_module_binding(receivers[0])
+                             or self._constructor_origins(receivers[0]) == (None,))):
                     continue
                 path = self._constructor_base_path(origins, patches)
                 if path:
                     record["constructor_base"] = path
                 continue
             selection = record.pop("_selected_member", None)
+            key = record.pop("_selection_key", None)
+            record.pop("_selection_name", None)
+            if invoked is None:
+                if any(isinstance(v, MethodReference) and v.capture
+                       and not self._stable_module_binding(v) for v in receivers):
+                    continue
+                if key and key.capture and not self._stable_module_binding(key):
+                    selection = None
+                if selection and any(self._receiver_capture(v) for v in receivers):
+                    member, _ = selection
+                    if self._member_was_changed(ClassValue(member.class_key), member.name):
+                        selection = None
             selectors = self._member_receiver_dependencies(receivers, patches)
             if selectors is None:
                 continue
@@ -1367,7 +1427,8 @@ class LocalInheritanceMixin:
                 if selectors:
                     record["member_lookup_paths"] = selectors
                 if selection is not None:
-                    field, expected = selection
+                    member, expected = selection
+                    field = member.origin
                     if (paths == [expected]
                             and self._valid_inheritance_origin(field, "__new__", patches)
                             and (not field.read or not field.read.observed

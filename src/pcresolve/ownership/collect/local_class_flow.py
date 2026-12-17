@@ -134,6 +134,9 @@ class LocalClassFlowMixin:
                 if name in changes:
                     self._write_inheritance_values(changes[name], member)
             for record in self._inheritance_deferred[first_record:]:
+                key_name = record.get("_selection_name")
+                if key_name in changes and changes[key_name] != (record["_selection_key"],):
+                    record.pop("_selected_member", None)
                 paths, method = record["function_local_member"]
                 receivers = record["_inheritance_receiver_values"]
                 name = path.receivers.get(id(record))

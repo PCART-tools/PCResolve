@@ -871,7 +871,8 @@ class SingleFileCallCollectionMixin:
             inner_call = node.func.value
             func_top, func_name = self._resolve_func_top(inner_call.func)
             if func_top and func_top not in ("local", "python", "unknown", ""):
-                ret = _match_result_owner(func_top, func_name)
+                ret = _match_result_owner(
+                    func_top, func_name, self._result_import_path(inner_call))
                 if ret:
                     return ret
                 preserved = self._receiver_preserving_result_owner(

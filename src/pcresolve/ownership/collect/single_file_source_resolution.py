@@ -413,8 +413,7 @@ class SingleFileSourceResolutionMixin:
             display = ""
         result_source = self._regular_call_result_source(node, call_key)
         fields = None
-        if result_source == "python" or (
-                result_source is None and isinstance(node.func, ast.Name)):
+        if result_source in (None, "python") and isinstance(node.func, (ast.Name, ast.Attribute)):
             origins = self._inheritance_values(node.func)
             if len(origins) == 1 and isinstance(origins[0], ImportedBase):
                 fields = self._imported_tuple_fields(node, origins[0])
@@ -432,14 +431,24 @@ class SingleFileSourceResolutionMixin:
     #  @param origin Imported callable in the current lexical environment.
     #  @return Positional sources, or None without a usable contract.
     def _imported_tuple_fields(self, node, origin):
-        fields = _result_tuple_fields(origin.path, not node.args and not node.keywords)
+        fields = _result_tuple_fields(origin.path, not node.args and not node.keywords,
+                                      self._tuple_layouts)
         if not fields or _may_be_patched(
                 origin.path, "__call__", self._inheritance_import_patches()):
             return None
+        self._guard_result_import(node, origin)
+        return fields
+
+    ## Recheck a deferred result contract against the import at invocation.
+    ## 在调用时根据实际导入重新检查延迟求值的返回值契约。
+    #
+    #  @param node Call producing the result.
+    #  @param origin Callable identity at definition time.
+    #  @return None.
+    def _guard_result_import(self, node, origin):
         if self._inheritance_bodies:
             writes = tuple(body.saved_writes for body in self._inheritance_bodies)
-            self._tuple_call_guards[node.lineno, node.col_offset] = origin, writes
-        return fields
+            self._result_call_guards[node.lineno, node.col_offset] = origin, writes
 
     ## Determine the result-object source for an ordinary resolved call.
     ## 确定普通已解析调用的结果对象来源。
@@ -474,10 +483,11 @@ class SingleFileSourceResolutionMixin:
                                 else "builtins")
                     if qualified == expected:
                         return UnknownSource("getattr")
-        mapped_owner = _match_result_owner(func_top, func_name)
+        path = self._result_import_path(node)
+        mapped_owner = _match_result_owner(func_top, func_name, path)
         if mapped_owner is not None:
             result_source = (
-                _match_result_python_shape(func_top, func_name)
+                _match_result_python_shape(func_top, func_name, path)
                 or mapped_owner)
         else:
             preserved = self._receiver_preserving_result_owner(

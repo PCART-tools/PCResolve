@@ -82,6 +82,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
     def __init__(self, module_name=None, is_package=False, file_path="", analysis_budget=None):
         self._analysis_budget = analysis_budget
         self._member_lookups = {}
+        self._tuple_layouts = {}
         self.module_name = module_name
         self.is_package = is_package
         self._file_path = file_path
@@ -180,8 +181,10 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self._import_alias_reads = {}
         self.invoked_imports = {}
         self.invoked_aliases = {}
-        self._tuple_call_guards = {}
-        self.invalid_tuple_calls = frozenset()
+        self._result_call_guards = {}
+        self.result_imports = set()
+        self._shadowed_functions = frozenset()
+        self.invalid_result_calls = frozenset()
         self._init_local_inheritance()
 
     ## Visit with mapping joins disabled for loop/exception-assigned names.

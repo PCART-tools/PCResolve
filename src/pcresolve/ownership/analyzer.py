@@ -35,7 +35,9 @@ from pcresolve.ownership.sources import (
 from pcresolve.frontend.source_snapshot import SourceStore, OWNERSHIP_SOURCE
 from pcresolve.ownership.ownership_model import OwnershipProofBudget, OwnershipRun, ProjectSnapshot
 from pcresolve.ownership.classification import ClassificationPipeline
-from pcresolve.ownership.ownership_contracts import current_member_lookups
+from pcresolve.ownership.ownership_contracts import (
+    _FUNCTION_PATHS, current_member_lookups, current_tuple_layouts,
+)
 from pcresolve.ownership.decorator_provenance import build_decorator_index, lookup_decorated_by
 from pcresolve.ownership.library_usage import build_library_usage
 from pcresolve.ownership.source_resolution import SourceSetResolver
@@ -174,8 +176,10 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
     #  @return None; project state and the cross-file resolution pipeline are initialized.
     def __init__(self, project_root, analysis_limits=None, reuse_source_facts=False):
         self._member_lookups = current_member_lookups()
+        self._tuple_layouts = current_tuple_layouts()
         self.reuse_source_facts = reuse_source_facts
         self._source_fact_cache = {}
+        self._shadowed_functions = frozenset()
         self.analysis_limits = analysis_limits
         self.module_mapper = ModuleMapper(project_root)
         self.project_root = (self.module_mapper.project_root
@@ -479,6 +483,9 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
         diagnostics = run.diagnostics
 
         next_source_facts = {}
+        shadowed = frozenset(path for path in _FUNCTION_PATHS
+                             if self._local_import_path(path, "", ""))
+        changed = self._shadowed_functions ^ shadowed
         for module in all_modules:
             if budget is not None:
                 budget.checkpoint(force=True)
@@ -525,7 +532,7 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
             cached = (find_source_fact_entry(self._source_fact_cache, file_path,
                                              document, module, package)
                       if self.reuse_source_facts else None)
-            if cached is not None:
+            if cached is not None and changed.isdisjoint(cached.facts.visitor.result_imports):
                 tracer = clone_source_facts(cached.facts, document, budget)
                 run.source_facts_reused += 1
                 next_source_facts[file_path] = cached
@@ -533,6 +540,8 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
                 tracer = SingleFileAnalyzer(module_name=module, is_package=package,
                     file_path=file_path, analysis_budget=budget)
                 tracer._member_lookups = self._member_lookups
+                tracer._tuple_layouts = self._tuple_layouts
+                tracer._shadowed_functions = shadowed
                 tracer.visit(document.tree)
                 if self.reuse_source_facts:
                     pristine = capture_source_facts(tracer, document, budget)
@@ -584,6 +593,7 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
         # Publish only after the full analysis succeeds.  A failed run keeps
         # the previous pristine cache, which is still guarded by source identity.
         self._source_fact_cache = next_source_facts
+        self._shadowed_functions = shadowed
         return result
 
     # ── provenance helpers ───────────────────────────────────────────────

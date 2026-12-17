@@ -712,7 +712,8 @@ class SingleFileAssignmentMixin:
         unpacked_owner = None
         if isinstance(node.value, ast.Call):
             func_top, func_name = self._resolve_func_top(node.value.func)
-            unpacked_owner = _match_result_item_owner(func_top, func_name)
+            unpacked_owner = _match_result_item_owner(
+                func_top, func_name, self._result_import_path(node.value))
         items = normalized.tuple_fields if isinstance(normalized, CallResult) else None
         if items:
             fields = tuple(ContainerItem(normalized, i) for i in range(len(items.items)))

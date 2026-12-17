@@ -140,7 +140,8 @@ class DeferredImportMixin:
         values = self._inheritance_values(node.func)
         if len(values) != 1 or not isinstance(values[0], ImportedBase):
             return
-        origin = self._defer_import(node.func, values[0], local=position in self._tuple_call_guards)
+        origin = self._defer_import(
+            node.func, values[0], local=position in self._result_call_guards)
         if origin.read:
             if origin.read is values[0].read and _may_be_patched(
                     origin.path, "__call__", self._inheritance_import_patches()):
@@ -178,8 +179,8 @@ class DeferredImportMixin:
         binding = scope.receiver_binding(read.name) if scope else None
         return binding is None or self._binding_key(binding) != origin.binding_key
 
-    ## Freeze invocation evidence and validate tuple layouts without retaining scopes.
-    ## 固化调用证据并校验元组布局，不保留作用域对象。
+    ## Freeze invocation evidence and validate result contracts without retaining scopes.
+    ## 固化调用证据并校验结果契约，不保留作用域对象。
     #
     #  @return None.
     def _finish_import_reads(self):
@@ -198,7 +199,7 @@ class DeferredImportMixin:
                 self.invoked_aliases[position] = tuple(
                     path + "." + member if path and member else path for path in paths)
         invalid = set()
-        for position, (origin, writes) in self._tuple_call_guards.items():
+        for position, (origin, writes) in self._result_call_guards.items():
             paths = self.invoked_imports.get(position)
             if paths:
                 if paths != (origin.path,):
@@ -222,7 +223,7 @@ class DeferredImportMixin:
                        if isinstance(owner, str)]
             if _may_be_patched(origin.path, "__call__", patches):
                 invalid.add(position)
-        self.invalid_tuple_calls = frozenset(invalid)
-        self._tuple_call_guards.clear()
+        self.invalid_result_calls = frozenset(invalid)
+        self._result_call_guards.clear()
         self._import_calls.clear()
         self._import_alias_reads.clear()

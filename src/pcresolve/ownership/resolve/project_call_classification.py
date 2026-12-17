@@ -299,7 +299,8 @@ class ProjectCallClassificationMixin:
         result = source.container if isinstance(source, ContainerItem) else source
         if not isinstance(result, CallResult):
             return ()
-        paths = tracer.invoked_imports.get((result.call_lineno, result.call_col_offset), ())
+        position = result.call_lineno, result.call_col_offset
+        paths = tracer.invoked_imports.get(position, ())
         if not paths:
             return ()
         if isinstance(source, ContainerItem):
@@ -307,9 +308,10 @@ class ProjectCallClassificationMixin:
                 return ()
             field = _tuple_source_item(result.tuple_fields, source.index)
             return tuple(dict.fromkeys(path if path == field else None for path in paths))
+        if position in tracer.invalid_result_calls:
+            return (None,)
         if result.tuple_fields:
-            position = result.call_lineno, result.call_col_offset
-            return (None,) if position in tracer.invalid_tuple_calls else ()
+            return ()
         return paths if result.result_source is None else ()
 
     ## Check actual local module prefixes, excluding a dotted source filename itself.
@@ -363,7 +365,8 @@ class ProjectCallClassificationMixin:
             source = detail.get("import_receiver", receiver)
             paths = self._invoked_result_paths(source, tracer)
             if detail.get("receiver_container_kind") and not (
-                    isinstance(source, CallResult) and source.tuple_fields):
+                    isinstance(source, CallResult) and (source.tuple_fields or
+                    (source.call_lineno, source.call_col_offset) in tracer.invalid_result_calls)):
                 return None
             if isinstance(base, InstanceMethod) or "import_receiver" in detail:
                 suffix = detail.get("import_suffix", "." + name.rsplit(".", 1)[-1])

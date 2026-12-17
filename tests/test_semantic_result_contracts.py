@@ -117,6 +117,73 @@ def test_scipy_bisplev_result_is_numpy_owned():
     ).top_library == "numpy"
 
 
+def test_function_contract_requires_the_exact_imported_callable():
+    result = _analyze(
+        "import scipy.other as foreign\n"
+        "import scipy.spatial.distance as distance\n"
+        "from json.other import dumps as encode\n"
+        "import json\n"
+        "saved = distance.cdist\n"
+        "ok = saved(a, b)\n"
+        "ok.mean()\n"
+        "foreign.cdist(a, b).mean()\n"
+        "obj = foreign.Client()\n"
+        "wrong = obj.cdist(a, b)\n"
+        "wrong.mean()\n"
+        "left, right = foreign.svd(a)\n"
+        "left.mean()\n"
+        "other = foreign.svd(a)[0]\n"
+        "other.mean()\n"
+        "text = encode(data)\n"
+        "text.strip()\n"
+        "codec = json.Codec()\n"
+        "value = codec.dumps(data)\n"
+        "value.strip()\n"
+    )
+    assert _call(result, "ok.mean()").top_library == "numpy"
+    for expr in ("foreign.cdist(a, b).mean()", "wrong.mean()", "left.mean()", "other.mean()"):
+        assert _call(result, expr).top_library != "numpy"
+    for expr in ("text.strip()", "value.strip()"):
+        assert _call(result, expr).top_library != "python"
+
+
+def test_function_contract_respects_local_shadowing_across_cache_hits(tmp_path):
+    from pcresolve import ProjectAnalyzer
+
+    (tmp_path / "consumer.py").write_text(
+        "import json\ntext = json.dumps(data)\ntext.strip()\n", encoding="utf8")
+    analyzer = ProjectAnalyzer(str(tmp_path), reuse_source_facts=True)
+    assert _call(analyzer.analyze(), "text.strip()").top_library == "python"
+    (tmp_path / "json.py").write_text("def dumps(data): return data\n", encoding="utf8")
+    assert _call(analyzer.analyze(), "text.strip()").top_library != "python"
+
+
+def test_function_contract_checks_deferred_import():
+    result = _analyze(
+        "import json\n"
+        "def run():\n"
+        "    text = json.dumps(data)\n"
+        "    text.strip()\n"
+        "import other as json\n"
+        "run()\n"
+    )
+    assert _call(result, "text.strip()").top_library != "python"
+
+
+def test_module_function_and_bound_method_have_separate_contracts():
+    result = _analyze(
+        "import re.other as foreign\n"
+        "import re\n"
+        "items = foreign.split(data)\n"
+        "items.append(x)\n"
+        "matcher = re.compile('a')\n"
+        "parts = matcher.split(data)\n"
+        "parts.append(x)\n"
+    )
+    assert _call(result, "items.append(x)").top_library != "python"
+    assert _call(result, "parts.append(x)").top_library == "python"
+
+
 def test_stdlib_path_iterators_yield_python_strings():
     result = _analyze(
         "import glob\n"

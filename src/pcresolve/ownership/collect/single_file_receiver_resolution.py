@@ -13,10 +13,11 @@
 import ast
 
 from pcresolve.ownership.builtin_ownership import _BUILTIN_CONTAINER_METHODS
+from pcresolve.ownership.collect.local_class_facts import ImportedBase, _may_be_patched
 from pcresolve.ownership.ownership_contracts import (
     _COMPARE_RESULT_METHODS, _CONVERSION_ATTRIBUTE_TARGETS,
     _CONVERSION_METHOD_TARGETS, _RECEIVER_PRESERVE_UFUNCS,
-    _match_result_item_owner, _match_result_owner,
+    _FUNCTION_NAMES, _FUNCTION_PATHS, _match_result_item_owner, _match_result_owner,
 )
 from pcresolve.ownership.collect.single_file_container_shapes import _container_kind
 from pcresolve.ownership.sources import (
@@ -613,6 +614,30 @@ class SingleFileReceiverResolutionMixin:
                 return (prefix_top, func_node.attr)
         return (None, None)
 
+    ## Recover the exact import behind a function or a saved alias.
+    ## 解析函数或其已保存别名对应的完整导入路径。
+    #
+    #  @param node Call expression to check.
+    #  @return Import path, an empty path for invalid evidence, or None for a receiver.
+    def _result_import_path(self, node):
+        func = node.func
+        if not (isinstance(func, ast.Name)
+                or isinstance(func, ast.Attribute) and func.attr in _FUNCTION_NAMES):
+            return None
+        origins = self._inheritance_values(func)
+        if len(origins) != 1 or not isinstance(origins[0], ImportedBase):
+            return None
+        origin = origins[0]
+        path = origin.path
+        if path not in _FUNCTION_PATHS:
+            return path
+        self.result_imports.add(path)
+        if (path in self._shadowed_functions
+                or _may_be_patched(path, "__call__", self._inheritance_import_patches())):
+            return ""
+        self._guard_result_import(node, origin)
+        return path
+
     ## Resolve a verified owner for an item selected from a call result.
     ## 解析从调用结果选出的元素的已验证归属。
     #
@@ -624,7 +649,8 @@ class SingleFileReceiverResolutionMixin:
     #  @return Verified item owner string, or None.
     def _resolve_call_result_item_owner(self, call_node):
         func_top, func_name = self._resolve_func_top(call_node.func)
-        owner = _match_result_item_owner(func_top, func_name)
+        owner = _match_result_item_owner(
+            func_top, func_name, self._result_import_path(call_node))
         if owner is not None:
             return owner
         method_source = normalize_source(self._resolve_methods(call_node))
@@ -757,7 +783,8 @@ class SingleFileReceiverResolutionMixin:
             func_top, func_name = self._resolve_func_top(call_node.func)
             if func_top and func_top not in ("local", "python", "unknown", ""):
                 # Check explicit result-owner map (cdist → numpy).
-                ret = _match_result_owner(func_top, func_name)
+                ret = _match_result_owner(
+                    func_top, func_name, self._result_import_path(call_node))
                 if ret:
                     return ret
                 preserved = self._receiver_preserving_result_owner(
