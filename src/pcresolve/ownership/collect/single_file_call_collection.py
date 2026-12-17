@@ -61,6 +61,10 @@ class SingleFileCallCollectionMixin:
         self._snapshot_super_base_path(node, base, location)
         self._snapshot_call_assignment(func_name, location)
         self._defer_import_call(node, location)
+        if self._result_call_guards and self._inheritance_bodies:
+            origins = self._result_origins(node.func)
+            if origins:
+                location["_result_guards"] = tuple(origin.position for origin in origins)
         # Chained call records precede the visit that binds their inner receiver.
         # 链式调用记录早于其内部接收者的求值，待接收者访问后补充证据。
         tracked = self._inheritance_classes and isinstance(node.func, (ast.Attribute, ast.Name))
@@ -470,6 +474,9 @@ class SingleFileCallCollectionMixin:
             "base": base,
             "direct_name_callee": direct_name,
         }
+        guards = location.pop("_result_guards", None)
+        if guards:
+            self._result_consumers.append((record, guards))
         record.update(location)
         self.api_calls.append(record)
         pending = record.pop("_pending_receiver", None)

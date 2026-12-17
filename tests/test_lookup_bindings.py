@@ -110,3 +110,46 @@ def test_loop_carried_key_must_stay_proven(tmp_path):
             key = value
     """)
     assert calls["obj.send"].top_library != "kit"
+
+
+@pytest.mark.parametrize("configured", [False, True])
+@pytest.mark.parametrize("after, valid", [
+    ("run()\nBox.catalog.pick = replacement", True),
+    ("Box.catalog.pick = replacement\nrun()", False),
+    ("Box.catalog = replacement\nrun()", False),
+    ("Box.catalog.other = replacement\nrun()", True),
+    ("Box.catalog.pick = replacement", False),
+    ("run()\nBox.catalog.pick = replacement\nrun()", False),
+])
+def test_selector_extracted_inside_deferred_body(tmp_path, configured, after, valid):
+    (tmp_path / "example.py").write_text(
+        "import kit\nclass Box(kit.Base): entry = kit.Widget()\n"
+        "def run():\n    pick = Box.catalog.pick\n    alias = pick\n"
+        "    obj = alias('entry')\n    obj.send()\n" + after, encoding="utf8")
+    rule = MemberLookup("kit.Base.catalog.pick", "kit.Widget", "label")
+    with member_lookups([rule] if configured else []):
+        result = analyze_project(str(tmp_path))
+    calls = {c.func_name: c for c in result.all_api_calls}
+    assert calls["alias"].top_library == ("kit" if valid else "unknown")
+    assert calls["obj.send"].top_library == ("kit" if valid and configured else "unknown")
+    if not valid:
+        assert not calls["obj.send"].alternatives
+        ref = next(r for r in result.all_symbol_provenance if r.symbol == "obj")
+        assert not ref.alternatives and ref.top_library == "unknown"
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("Box.catalog = replacement", "kit"),
+    ("saved.pick = replacement", "unknown"),
+    ("saved = replacement", "unknown"),
+])
+def test_saved_namespace_and_deferred_selector_have_distinct_read_times(tmp_path, change, expected):
+    (tmp_path / "example.py").write_text(
+        "import kit\nclass Box(kit.Base): entry = kit.Widget()\n"
+        "saved = Box.catalog\ndef run():\n    pick = saved.pick\n"
+        "    obj = pick('entry')\n    obj.send()\n" + change + "\nrun()", encoding="utf8")
+    rule = MemberLookup("kit.Base.catalog.pick", "kit.Widget", "label")
+    with member_lookups([rule]):
+        result = analyze_project(str(tmp_path))
+    calls = {c.func_name: c for c in result.all_api_calls}
+    assert calls["pick"].top_library == calls["obj.send"].top_library == expected

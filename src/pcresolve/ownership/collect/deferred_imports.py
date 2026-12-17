@@ -6,10 +6,11 @@ import ast
 from dataclasses import replace
 
 from pcresolve.ownership.collect.local_class_facts import (
-    ImportedBase, ImportRead, InheritedAttribute, _attribute_root, _may_be_patched, merge_values,
+    GuardedResult, ImportedBase, ImportRead, InheritedAttribute, _attribute_root,
+    _may_be_patched, merge_values,
 )
 from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_MODULE
-from pcresolve.ownership.sources import CallResult, ContainerItem
+from pcresolve.ownership.sources import CallResult, ContainerItem, UnknownSource
 
 
 ## Record reads alongside closure effects and keep only resolved paths for project queries.
@@ -110,6 +111,37 @@ class DeferredImportMixin:
                 patches = patches - {(path, None)}
             paths.append(None if _may_be_patched(path, member, patches) else path)
         return tuple(dict.fromkeys(paths))
+
+    ## Keep the producer when a receiver, indexed item or chained result becomes a bare owner.
+    ## 接收者、索引元素或链式结果简化为归属名称后，仍保留其生产调用。
+    #
+    #  @param expr Evaluated expression or receiver of a pending call.
+    #  @return Contract dependencies carried by the receiver, excluding arguments.
+    def _result_origins(self, expr):
+        while isinstance(expr, (ast.Attribute, ast.Subscript, ast.Call, ast.NamedExpr)):
+            if isinstance(expr, ast.Call):
+                position = expr.lineno, expr.col_offset
+                if position in self._result_call_guards:
+                    return (GuardedResult(position),)
+                expr = expr.func
+            else:
+                expr = expr.value
+        if isinstance(expr, ast.Name):
+            binding, _ = self._inheritance_binding(expr.id)
+            if binding and binding.inheritance_values:
+                return tuple(v for v in binding.inheritance_values if isinstance(v, GuardedResult))
+        return ()
+
+    ## Link a symbol record to the guarded results in its lexical binding.
+    ## 将符号记录关联到词法绑定中需要验证的返回值。
+    #
+    #  @param target Assigned name at this source position.
+    #  @param values Alternatives captured before the target is rebound.
+    #  @return None.
+    def _remember_result_alias(self, target, values):
+        guards = tuple(v.position for v in values if isinstance(v, GuardedResult))
+        if guards:
+            self._result_aliases[target.lineno, target.col_offset, target.id] = guards
 
     ## Register the callable before argument evaluation can affect its binding.
     ## 在参数求值可能改变绑定前登记可调用对象。
@@ -224,6 +256,17 @@ class DeferredImportMixin:
             if _may_be_patched(origin.path, "__call__", patches):
                 invalid.add(position)
         self.invalid_result_calls = frozenset(invalid)
+        for record, producers in self._result_consumers:
+            if not invalid.isdisjoint(producers):
+                record.update(top="unknown", chain=["unknown"],
+                              base=UnknownSource("invalidated result contract"),
+                              function_local_resolved_func=record["func_name"])
+                record.pop("import_receiver", None)
+        self._result_consumers.clear()
+        for position, producers in self._result_aliases.items():
+            if not invalid.isdisjoint(producers):
+                self.invoked_aliases[position] = (None,)
+        self._result_aliases.clear()
         self._result_call_guards.clear()
         self._import_calls.clear()
         self._import_alias_reads.clear()

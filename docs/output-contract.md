@@ -159,6 +159,13 @@ to use the same evidence. Branches must agree on the binding. A changed
 or dynamic key cannot confirm a selection. Without a contract or independent
 type evidence, a matching declaration from the same library can supply an
 `alternatives` entry while the primary owner remains `unknown`.
+
+The time of each attribute read matters. If a function reads
+`pick = Box.catalog.pick` after another statement has replaced `pick`, the
+original lookup contract cannot justify the returned object's owner.
+A callable saved before the replacement retains its earlier binding.
+Saving only `Box.catalog` still leaves the method lookup to be checked.
+
 The declaration must have at most `max_positional` positional arguments and
 no argument unpacking or `rename_keyword`. An empty rename keyword means
 the contract asserts that no keyword changes the registration name.
@@ -176,6 +183,14 @@ Function contracts match the full imported callable path, including through
 an alias. Receiver method contracts are tracked separately. For example,
 `matplotlib.pyplot.subplots()` returns a Python tuple. An instance method
 called `subplots` does not inherit that contract.
+
+An index, unpacking target, alias or chained method can depend on the
+contract of the call that produced its receiver. If a visible rebinding
+or replacement invalidates that contract, the dependent calls and symbol
+records lose that evidence together. Without a directly observed invocation,
+PCResolve checks the final enclosing binding before retaining the contract.
+An unresolved result can therefore remain `unknown` even when the new
+callable's import path is known.
 
 Callers can supply positional evidence for an imported function returning
 a fixed-size tuple. For a factory whose first element always belongs to the

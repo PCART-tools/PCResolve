@@ -675,7 +675,7 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
                     self._analysis_budget.checkpoint()
                 position = (ref.lineno, ref.col_offset, ref.symbol)
                 paths = tracer.invoked_aliases.get(position)
-                if not paths and tracer.invoked_imports:
+                if not paths and (tracer.invoked_imports or tracer.invalid_result_calls):
                     paths = self._invoked_result_paths(ref.source, tracer)
                 if paths:
                     observed = self._classify_invoked_paths(paths, module, tracer, module_tracers)

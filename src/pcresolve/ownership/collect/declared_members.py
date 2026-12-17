@@ -342,7 +342,9 @@ class DeclaredMemberMixin:
             origin = value.origin
         else:
             shared = InheritedAttribute(ClassValue(value.receiver.class_key), value.name)
-            bases = self._inheritance_member(value.receiver, value.name)
+            # A saved namespace survives replacement of the original class attribute.
+            bases = (value.callable_origins if value.capture
+                     else self._inheritance_member(value.receiver, value.name))
             if len(bases) != 1 or not isinstance(bases[0], ImportedBase):
                 return (None,)
             origin = replace(bases[0], path=bases[0].path + "." + value.name)

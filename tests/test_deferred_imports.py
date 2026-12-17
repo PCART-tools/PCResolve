@@ -3,7 +3,7 @@ from textwrap import dedent
 
 import pytest
 
-from pcresolve import analyze_project
+from pcresolve import analyze_project, analyze_source
 from pcresolve.ownership import ownership_contracts as contracts
 
 
@@ -125,6 +125,133 @@ def test_tuple_layout_belongs_to_the_invoked_path(tmp_path, timeline, factory,
         _check(calls[name], element, expected)
     for name in ("left", "right", "item"):
         assert refs[name].top_library == element
+
+
+@pytest.mark.parametrize("timeline, valid", [
+    ("run(); api = other", True),
+    ("api = other; run()", False),
+    ("run(); api = other; run()", False),
+    ("api.svd = other.svd; run()", False),
+    ("api = other", False),
+])
+def test_item_contract_follows_producer_at_invocation(tmp_path, timeline, valid):
+    calls, refs = _analyze(tmp_path, """
+        import scipy.linalg as api
+        import other
+        def run():
+            first, second, third = api.svd(data)
+            part = api.svd(data)[0]
+            copy = part
+            first.mean()
+            part.sum()
+            copy.copy()
+            api.svd(data)[1].reshape(2, 2)
+            part = other.Widget()
+            part.draw()
+    """, timeline)
+    for name in ("first.mean", "part.sum", "copy.copy", "api.svd(data)[1].reshape"):
+        call = calls[name]
+        assert call.top_library == ("numpy" if valid else "unknown"), name
+        if not valid:
+            assert "numpy" not in call.alternatives
+    if not valid:
+        for name in ("first", "second", "third", "copy"):
+            assert refs[name].top_library == "unknown"
+    assert calls["part.draw"].top_library == "other"
+
+
+@pytest.mark.parametrize("timeline", ["api = other; run()", "api = other"])
+def test_chained_results_keep_their_import_guard(tmp_path, timeline):
+    calls, refs = _analyze(tmp_path, """
+        import scipy.spatial.distance as api
+        import other
+        def run():
+            result = api.cdist(a, b).mean()
+            result.sum()
+            api.cdist(a, b).mean().copy()
+    """, timeline)
+    for name in ("result.sum", "api.cdist(a, b).mean().copy"):
+        assert calls[name].top_library == "unknown"
+    assert refs["result"].top_library == "unknown"
+
+
+@pytest.mark.parametrize("timeline, valid", [
+    ("", True),
+    ("run(); api = other", True),
+    ("api = other", False),
+    ("api.dumps = other.dumps", False),
+    ("api = other; run()", False),
+])
+def test_result_guard_without_an_observed_call(tmp_path, timeline, valid):
+    calls, refs = _analyze(tmp_path, """
+        import json as api
+        import other
+        def run():
+            text = api.dumps(data)
+            text.strip()
+            api.dumps(data).lower()
+    """, timeline)
+    expected = "python" if valid else "unknown"
+    for name in ("text.strip", "api.dumps(data).lower"):
+        assert calls[name].top_library == expected
+    assert refs["text"].top_library == expected
+
+
+def test_cached_deferred_results_preserve_independent_receivers(tmp_path):
+    from pcresolve import ProjectAnalyzer
+
+    (tmp_path / "consumer.py").write_text(dedent("""
+        import scipy.linalg as api
+        import unrelated
+        saved = api.svd
+        def run():
+            old = saved(data)[0]
+            old.copy()
+            live = api.svd(data)[0]
+            alias = live
+            alias.copy()
+            fresh = unrelated.make(live)
+            fresh.draw()
+        import different as api
+    """), encoding="utf8")
+    (tmp_path / "entry.py").write_text("from consumer import run\nrun()\n", encoding="utf8")
+    analyzer = ProjectAnalyzer(str(tmp_path), reuse_source_facts=True)
+    for _ in range(2):
+        result = analyzer.analyze()
+        calls = {c.func_name: c for c in result.all_api_calls}
+        assert calls["old.copy"].top_library == "numpy"
+        assert calls["alias.copy"].top_library == "unknown"
+        assert calls["fresh.draw"].top_library == "unrelated"
+
+
+def test_single_file_consumers_cannot_keep_a_rejected_contract():
+    result = analyze_source(dedent("""
+        import scipy.linalg as matrix
+        import json as codec
+        def run():
+            left, middle, right = matrix.svd(data)
+            left.copy()
+            matrix.svd(data)[0].sum()
+            text = codec.dumps(data)
+            text.strip()
+        import other as matrix
+        import other as codec
+        run()
+    """))
+    calls = {call.func_name: call for call in result.api_calls}
+    for name in ("left.copy", "matrix.svd(data)[0].sum", "text.strip"):
+        assert calls[name].top_library == "unknown"
+        assert calls[name].chain == ["unknown"]
+
+
+def test_named_result_alias_keeps_the_producer_guard(tmp_path):
+    calls, refs = _analyze(tmp_path, """
+        import scipy.linalg as api
+        def run():
+            if (item := api.svd(data)[0]):
+                item.copy()
+    """, "import other as api\nrun()")
+    assert calls["item.copy"].top_library == refs["item"].top_library == "unknown"
 
 
 def test_enclosing_scope_and_different_members_of_one_library(tmp_path):

@@ -174,7 +174,7 @@ class ProjectCallClassificationMixin:
     #  @return Classified project-level call record.
     def _classified_call_record(
             self, module, call_detail, tracer, module_tracers):
-        if tracer.invoked_imports:
+        if tracer.invoked_imports or tracer.invalid_result_calls:
             invoked = self._classify_invoked_call(call_detail, module, tracer, module_tracers)
             if invoked is not None:
                 return invoked
@@ -300,6 +300,8 @@ class ProjectCallClassificationMixin:
         if not isinstance(result, CallResult):
             return ()
         position = result.call_lineno, result.call_col_offset
+        if position in tracer.invalid_result_calls:
+            return (None,)
         paths = tracer.invoked_imports.get(position, ())
         if not paths:
             return ()
@@ -308,8 +310,6 @@ class ProjectCallClassificationMixin:
                 return ()
             field = _tuple_source_item(result.tuple_fields, source.index)
             return tuple(dict.fromkeys(path if path == field else None for path in paths))
-        if position in tracer.invalid_result_calls:
-            return (None,)
         if result.tuple_fields:
             return ()
         return paths if result.result_source is None else ()

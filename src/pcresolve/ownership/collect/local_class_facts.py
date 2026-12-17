@@ -77,6 +77,13 @@ class SelectorKey:
     capture: tuple = ()
 
 
+## Producer of a result whose contract must hold at invocation.
+## 产生返回值的调用位置，其契约须在实际调用时仍成立。
+@dataclass(frozen=True)
+class GuardedResult:
+    position: tuple
+
+
 ## One deferred read of a class member, checked at each known invocation.
 ## 在每个可见调用位置验证的一次延迟类成员读取。
 @dataclass(eq=False)
@@ -710,6 +717,8 @@ class LocalInheritanceMixin:
     #  @return Direct values and captured positional elements, if present.
     def _inheritance_assignment_value(self, value):
         values = self._inheritance_values(value)
+        if not any(values) and self._result_call_guards:
+            values = self._result_origins(value) or values
         if len(values) == 1 and isinstance(values[0], ImportedBase):
             values = (self._defer_import(value, values[0]),)
         elif (values == (None,) and isinstance(value, ast.Attribute)
@@ -733,6 +742,8 @@ class LocalInheritanceMixin:
         values, elements = rhs
         if isinstance(target, ast.Name):
             self._set_inheritance_values(target.id, values)
+            if self._result_call_guards:
+                self._remember_result_alias(target, values)
             if len(values) == 1:
                 self._remember_import_alias(target, values[0])
             if (len(values) == 1 and isinstance(values[0], DeclaredMember)
@@ -745,6 +756,10 @@ class LocalInheritanceMixin:
                         path.aliases[target.id] = path.aliases.get(value.id, value.id)
             if isinstance(value, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
                 self._inheritance_escape(value)
+        elif (isinstance(target, (ast.Tuple, ast.List)) and values
+              and all(isinstance(v, GuardedResult) for v in values)):
+            for child in target.elts:
+                self._inheritance_assignment(child, rhs, value)
         elif (isinstance(target, (ast.Tuple, ast.List))
               and isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts)):
             elements = elements or (((), ()),) * len(target.elts)
@@ -962,6 +977,35 @@ class LocalInheritanceMixin:
             else:
                 self._inheritance_escape(arg)
 
+    ## Check a saved callable or the attribute read that still has to execute.
+    ## 区分已保存的可调用对象与尚待执行的属性读取，并检查对应绑定。
+    #
+    #  @param ref Method alias used by a deferred body.
+    #  @param bindings Live bindings at invocation, or None for the final module state.
+    #  @return Whether the same callable can still be obtained.
+    def _valid_method_reference(self, ref, bindings=None):
+        attribute = ref.attribute
+        captured = ref if ref.capture else attribute if attribute.capture else attribute.receiver
+        if not captured.capture:
+            return True
+        if bindings is None:
+            if not self._stable_module_binding(captured):
+                return False
+        else:
+            scope_id, name, construction = captured.capture
+            expected = captured
+            if isinstance(captured, ClassValue):
+                expected = ClassValue(captured.class_key, construction)
+            if bindings(scope_id, name) != (expected,):
+                return False
+        if ref.capture:
+            # The binding already holds the method, independent of later attribute writes.
+            return True
+        if ref.method:
+            return self._member_origins(attribute, ref.method) == ref.origins
+        return bool(attribute.capture) or not self._member_was_changed(
+            attribute.receiver, attribute.name)
+
     ## Resolve a deferred member read using the binding at a direct invocation.
     ## 按直接调用时的绑定解析延迟的成员读取。
     #
@@ -1000,15 +1044,8 @@ class LocalInheritanceMixin:
                         value = None
                 origins.append(None if changed else value)
         for receiver in record["_inheritance_receiver_values"]:
-            if isinstance(receiver, MethodReference) and receiver.capture:
-                scope_id, name, _ = receiver.capture
-                values = (receiver,) if bindings(scope_id, name) == (receiver,) else (None,)
-            elif isinstance(receiver, MethodReference):
-                attribute = receiver.attribute
-                live = self._live_member_receiver(attribute, bindings)
-                valid = live == (attribute,)
-                if not attribute.capture and attribute.receiver.capture:
-                    valid = valid and not self._member_was_changed(attribute.receiver, method)
+            if isinstance(receiver, MethodReference):
+                valid = self._valid_method_reference(receiver, bindings)
                 values = (receiver,) if valid else (None,)
             elif isinstance(receiver, (InheritedAttribute, DeclaredMember)):
                 values = self._live_member_receiver(receiver, bindings)
@@ -1394,9 +1431,9 @@ class LocalInheritanceMixin:
             key = record.pop("_selection_key", None)
             record.pop("_selection_name", None)
             if invoked is None:
-                if any(isinstance(v, MethodReference) and v.capture
-                       and not self._stable_module_binding(v) for v in receivers):
-                    continue
+                if any(isinstance(v, MethodReference) and not self._valid_method_reference(v)
+                       for v in receivers):
+                    origins = (None,)
                 if key and key.capture and not self._stable_module_binding(key):
                     selection = None
                 if selection and any(self._receiver_capture(v) for v in receivers):
@@ -1439,6 +1476,9 @@ class LocalInheritanceMixin:
             if (selectors is not None
                     and self._valid_inheritance_origin(value.origin, "__new__", patches)):
                 self.member_results[position] = value.origin.path, not value.typed, selectors
+            elif value.lookup_index >= 0:
+                # A rejected selection cannot establish a local owner for the assigned symbol.
+                self.invoked_aliases[position] = (None,)
         # Only the visitor uses live inheritance values. Keeping them on module
         # bindings would copy closure reads and patch histories into every cache clone.
         for binding in self.module_scope.bindings.values():
@@ -1571,7 +1611,9 @@ class LocalInheritanceMixin:
         scope = next(scope for scope in reversed(self.scope_stack)
                      if scope.kind in (SCOPE_CLASS, SCOPE_FUNCTION, SCOPE_MODULE))
         name = node.target.id
-        values = self._inheritance_values(node.value)
+        values, _ = self._inheritance_assignment_value(node.value)
+        if self._result_call_guards:
+            self._remember_result_alias(node.target, values)
         self._inheritance_expressions[node] = values
         if scope is self.current_scope():
             self._bind_target_name(name, source, node.target)

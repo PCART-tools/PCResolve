@@ -182,6 +182,8 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self.invoked_imports = {}
         self.invoked_aliases = {}
         self._result_call_guards = {}
+        self._result_aliases = {}
+        self._result_consumers = []
         self.result_imports = set()
         self._shadowed_functions = frozenset()
         self.invalid_result_calls = frozenset()
