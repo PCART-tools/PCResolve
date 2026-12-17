@@ -165,6 +165,9 @@ The time of each attribute read matters. If a function reads
 original lookup contract cannot justify the returned object's owner.
 A callable saved before the replacement retains its earlier binding.
 Saving only `Box.catalog` still leaves the method lookup to be checked.
+If a nested function uses the saved callable, the relevant read occurs
+when the enclosing function extracts the method. Conflicting observations
+of that read prevent the selector from confirming a result.
 
 The declaration must have at most `max_positional` positional arguments and
 no argument unpacking or `rename_keyword`. An empty rename keyword means
@@ -191,6 +194,14 @@ records lose that evidence together. Without a directly observed invocation,
 PCResolve checks the final enclosing binding before retaining the contract.
 An unresolved result can therefore remain `unknown` even when the new
 callable's import path is known.
+
+This check follows fixed positions in literal lists and tuples, constant
+keys in literal dictionaries, and elements of literal iterables in
+comprehensions. A change to one producer leaves unrelated slots intact.
+For directly resolved local functions, the check can also follow named
+and positional arguments, return values and chained calls such as
+`make().strip()`. Dynamic dispatch and arbitrary container mutations
+can leave the owner unresolved.
 
 Callers can supply positional evidence for an imported function returning
 a fixed-size tuple. For a factory whose first element always belongs to the
@@ -525,6 +536,15 @@ guaranteed precise resolution:
   elements of `matplotlib.pyplot.subplots()` have a Matplotlib owner. With
   explicit arguments only the first position has a guaranteed owner in this
   contract. A local module shadowing the import blocks the external evidence.
+- **Instance fields** can retain the source of an imported call assigned
+  to a known local instance. For example, after `box = Box()` and
+  `box.path = pathlib.Path(".")`, both `box.path.resolve()` and a call
+  through `p = box.path` can resolve to `pathlib.Path.resolve`. Evidence
+  is specific to the construction site and field. Writes through aliases,
+  deletion, unknown mutations and conflicting branches can invalidate it.
+  This rule covers ordinary storage within one execution scope. It skips
+  fields shadowed by class members, custom attribute hooks, slots and
+  classes with external bases.
 - **Declared class members** use the import binding at the declaration.
   For `part: kit.Widget = kit.Widget()`, a read such as `Box.part`,
   `getattr(Box, "part")`, or `vars(Box)["part"]` can resolve a following

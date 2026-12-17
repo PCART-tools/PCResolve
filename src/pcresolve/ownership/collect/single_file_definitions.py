@@ -660,19 +660,15 @@ class SingleFileDefinitionMixin:
         self.local.add(node.name)
         self._bind_target_name(node.name, "local", node)
         definitions = []
-        has_declaration = False
         for item in node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 definitions.append(item)
-            elif isinstance(item, (ast.Assign, ast.AnnAssign)) and isinstance(item.value, ast.Call):
-                has_declaration = True
         methods = [item.name for item in definitions]
         local_class = None
         imported = any(isinstance(base, ImportedBase) for base in origins)
         parent = (len(origins) == 1 and isinstance(origins[0], ClassValue)
                   and origins[0].construction is None)
-        local_root = not node.bases and (definitions or has_declaration)
-        if supported and (imported or parent or local_root):
+        if supported and (imported or parent or not node.bases):
             local_class = self._register_inheritance_class(scope.bindings[node.name], origins)
             local_class.methods = {item.name: MethodEffects(item) for item in definitions}
         bases = []

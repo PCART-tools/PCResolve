@@ -16,7 +16,7 @@ from dataclasses import replace
 
 from pcresolve.ownership.builtin_ownership import _is_builtin
 from pcresolve.ownership.ownership_contracts import (
-    _has_result_owner_contract, _match_result_item_owner,
+    _has_result_owner_contract, _match_result_item_owner, _match_result_owner,
 )
 from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_MODULE
 from pcresolve.ownership.sources import (
@@ -403,8 +403,14 @@ class SingleFileAssignmentMixin:
             self.container_kinds[container_name] = (
                 "list" if isinstance(node.value, ast.List) else "tuple")
             for index, element in enumerate(node.value.elts):
-                value_source = _builtin_value_source(
-                    element, self.get_base)
+                value_source = None
+                if isinstance(element, ast.Call):
+                    path = self._result_import_path(element)
+                    if path:
+                        value_source = _match_result_owner(None, None, path)
+                elif isinstance(element, ast.Subscript) and isinstance(element.value, ast.Call):
+                    value_source = self._resolve_call_result_item_owner(element.value)
+                value_source = value_source or _builtin_value_source(element, self.get_base)
                 if value_source:
                     self.container_items[
                         (container_name, index)] = value_source

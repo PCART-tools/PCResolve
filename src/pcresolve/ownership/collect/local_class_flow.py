@@ -5,7 +5,7 @@
 import ast
 from dataclasses import dataclass, field
 
-from pcresolve.ownership.collect.local_class_facts import ClassValue, merge_values
+from pcresolve.ownership.collect.local_class_facts import ClassValue, GuardedResult, merge_values
 
 
 ## Evidence changed since the start of one conditional or repeated suite.
@@ -21,6 +21,7 @@ class _Branch:
     mutations: set = field(default_factory=set)
     aliases: dict = field(default_factory=dict)
     receivers: dict = field(default_factory=dict)
+    fields: dict = field(default_factory=dict)
 
 
 ## Track only the names and object members affected on each control-flow path.
@@ -33,7 +34,8 @@ class LocalClassFlowMixin:
     #  @return None.
     def _start_inheritance_path(self, track_changes=False):
         self._inheritance_paths.append(
-            _Branch(self.current_scope(), self._inheritance_writes, track_changes))
+            _Branch(self.current_scope(), self._inheritance_writes, track_changes,
+                    fields=self._instance_fields.copy()))
 
     ## Save lexical values before the first assignment on a path.
     ## 在路径首次赋值前保存词法值。
@@ -62,6 +64,16 @@ class LocalClassFlowMixin:
     #  @param write Object identity and member.
     #  @return None.
     def _add_inheritance_write(self, write):
+        if self._instance_fields:
+            owner, name = write
+            if isinstance(owner, ClassValue):
+                if name in (None, "__class__", "__dict__", "__getattribute__", "__setattr__"):
+                    for key in list(self._instance_fields):
+                        if key[0] == owner or (not owner.construction
+                                              and key[0].class_key == owner.class_key):
+                            self._instance_fields.pop(key)
+                else:
+                    self._instance_fields.pop(write, None)
         if write in self._inheritance_writes:
             return
         self._inheritance_writes.add(write)
@@ -83,7 +95,7 @@ class LocalClassFlowMixin:
             if include_changes:
                 current = merge_values(path.intermediate.get(name, initial), current)
             values[name] = current
-        return values, path.members.intersection(path.writes)
+        return values, path.members.intersection(path.writes), self._instance_fields.copy()
 
     ## Restore the evidence at entry or at the start of a handler.
     ## 恢复入口或异常处理器开始时的证据。
@@ -92,7 +104,8 @@ class LocalClassFlowMixin:
     #  @return None.
     def _restore_inheritance_path(self, snapshot=None):
         path = self._inheritance_paths[-1]
-        values, writes = snapshot or ({}, ())
+        values, writes, fields = snapshot or ({}, (), path.fields)
+        self._instance_fields = fields.copy()
         path.writes.difference_update(path.members)
         path.writes.update(writes)
         for name, initial in path.original.items():
@@ -105,6 +118,11 @@ class LocalClassFlowMixin:
     #  @return None.
     def _finish_inheritance_path(self, *exits):
         path = self._inheritance_paths.pop()
+        fields = [state[2] if state else path.fields for state in exits]
+        if fields:
+            self._instance_fields = {
+                key: value for key, value in fields[0].items()
+                if all(branch.get(key) == value for branch in fields[1:])}
         path.writes.difference_update(path.members)
         for snapshot in exits:
             if snapshot:
@@ -129,7 +147,7 @@ class LocalClassFlowMixin:
             self._finish_inheritance_path(None)
             return
         if not literal or len(node.iter.elts) > 1:
-            changes, _ = self._inheritance_path(include_changes=True)
+            changes, _, _ = self._inheritance_path(include_changes=True)
             for name, member in path.mutations:
                 if name in changes:
                     self._write_inheritance_values(changes[name], member)
@@ -155,6 +173,9 @@ class LocalClassFlowMixin:
     #  @return None.
     def _bind_inheritance_iteration(self, target, values):
         scope = self.current_scope()
-        if target.id not in scope.bindings and any(isinstance(v, ClassValue) for v in values):
+        if target.id not in scope.bindings and any(
+                isinstance(v, (ClassValue, GuardedResult)) for v in values):
             self._bind_target_name(target.id, None, target, "iteration")
         self._set_inheritance_values(target.id, values)
+        if values:
+            self._remember_result_alias(target, values)

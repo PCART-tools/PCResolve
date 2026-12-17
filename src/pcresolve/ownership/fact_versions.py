@@ -5,6 +5,62 @@
 #  Mutation notifications for internal facts; versions are not schema fields.
 #  内部事实的变更通知；版本号不属于公共 schema 字段。
 
+from weakref import ref
+
+
+## Bound callback that lets the owning analysis or index expire with its last user.
+## 通过弱引用保存绑定回调，使分析器或索引可随最后一个使用者释放。
+class WeakCallback:
+    __slots__ = ("_owner", "_function")
+
+    ## Keep the function separately from the instance it observes.
+    ## 分开保存函数和被观察的实例。
+    #
+    #  @param method Bound instance method.
+    #  @return None.
+    def __init__(self, method):
+        self._owner = ref(method.__self__)
+        self._function = method.__func__
+
+    ## Expose the live receiver for callback inspection.
+    ## 返回当前仍存活的回调接收者。
+    #
+    #  @return Receiver or None if it has been released.
+    @property
+    def __self__(self):
+        return self._owner()
+
+    ## Forward a query or notification only while its owner is alive.
+    ## 仅在接收者存活时转发查询或通知。
+    #
+    #  @param args Positional arguments.
+    #  @param kwargs Keyword arguments.
+    #  @return Callback result or None for an expired observer.
+    def __call__(self, *args, **kwargs):
+        owner = self._owner()
+        if owner is not None:
+            return self._function(owner, *args, **kwargs)
+
+    ## Deduplicate observers by identity even for equal but distinct fact records.
+    ## 按身份为观察者去重，区分值相等的不同事实记录。
+    #
+    #  @param other Callback being compared.
+    #  @return Whether both callbacks target the same instance and function.
+    def __eq__(self, other):
+        return (isinstance(other, WeakCallback) and self._function is other._function
+                and self._owner() is other._owner())
+
+    ## Rebind graph observers through the same memo as their copied containers.
+    ## 使用容器副本的同一备忘表重新绑定图中的观察者。
+    #
+    #  @param memo Shared deepcopy identity map.
+    #  @return Callback observing the copied owner or the original expired callback.
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+        owner = self._owner()
+        if owner is None:
+            return self
+        return type(self)(self._function.__get__(deepcopy(owner, memo)))
 
 
 ## Ordered dictionary with constant-cost mutation generation.
@@ -330,6 +386,10 @@ class FactStructure:
     def watch(self, callback):
         if not hasattr(self, '_listeners'):
             self._listeners = []
+        elif any(isinstance(item, WeakCallback) and item.__self__ is None
+                 for item in self._listeners):
+            self._listeners = [item for item in self._listeners
+                               if not isinstance(item, WeakCallback) or item.__self__ is not None]
         if callback not in self._listeners:
             self._listeners.append(callback)
 
@@ -340,7 +400,7 @@ class FactStructure:
     #  @return None
     def _adopt(self, value):
         if isinstance(value, FactStructure):
-            value.watch(self._notify)
+            value.watch(WeakCallback(self._notify))
 
     ## Wrap versioned fields and notify replacement of their collection.
     ## 包装受版本跟踪的字段，并通知集合替换。
@@ -351,7 +411,8 @@ class FactStructure:
     def __setattr__(self, name, value):
         collection = self._versioned_fields.get(name)
         if collection is not None:
-            value = collection(value, changed=self._notify, adopt=self._adopt)
+            value = collection(value, changed=WeakCallback(self._notify),
+                               adopt=WeakCallback(self._adopt))
         object.__setattr__(self, name, value)
         if collection is not None:
             self._notify()

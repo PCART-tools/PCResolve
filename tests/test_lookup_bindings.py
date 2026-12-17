@@ -153,3 +153,27 @@ def test_saved_namespace_and_deferred_selector_have_distinct_read_times(tmp_path
         result = analyze_project(str(tmp_path))
     calls = {c.func_name: c for c in result.all_api_calls}
     assert calls["pick"].top_library == calls["obj.send"].top_library == expected
+
+
+@pytest.mark.parametrize("before, after, valid", [
+    ("", "run()\nBox.catalog.pick = replacement", True),
+    ("", "Box.catalog.pick = replacement\nrun()", False),
+    ("    Box.catalog.pick = replacement\n", "run()", True),
+    ("", "run()\nBox.catalog.pick = replacement\nrun()", False),
+])
+@pytest.mark.parametrize("configured", [False, True])
+def test_nested_selector_is_bound_when_outer_function_runs(
+        tmp_path, before, after, valid, configured):
+    (tmp_path / "demo.py").write_text(
+        "import kit\nclass Box(kit.Base): entry = kit.Widget()\n"
+        "def run():\n    pick = Box.catalog.pick\n" + before +
+        "    def inner():\n        obj = pick('entry')\n        obj.send()\n"
+        "    inner()\n" + after, encoding="utf8")
+    rule = MemberLookup("kit.Base.catalog.pick", "kit.Widget", "label")
+    with member_lookups([rule] if configured else []):
+        result = analyze_project(str(tmp_path))
+    calls = {c.func_name: c for c in result.all_api_calls}
+    assert calls["pick"].top_library == ("kit" if valid else "unknown")
+    assert calls["obj.send"].top_library == ("kit" if valid and configured else "unknown")
+    if not valid:
+        assert not calls["obj.send"].alternatives

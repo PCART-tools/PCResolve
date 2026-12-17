@@ -12,6 +12,7 @@
 
 
 import ast
+from weakref import proxy
 from pcresolve.ownership.collect.single_file_method_resolution import SingleFileMethodResolutionMixin
 from pcresolve.ownership.collect.single_file_binding_resolution import (
     SingleFileBindingResolutionMixin,
@@ -42,7 +43,7 @@ from pcresolve.facts.import_facts import import_facts, resolve_relative_module
 from pcresolve.ownership.scope import Scope, SCOPE_MODULE, SCOPE_CLASS
 from pcresolve.ownership.sources import source_display
 from pcresolve.ownership.call_graph import FunctionId, ModuleCallGraph
-from pcresolve.ownership.fact_versions import FactStructure, VersionedList
+from pcresolve.ownership.fact_versions import FactStructure, VersionedList, WeakCallback
 
 from pcresolve.ownership.types import FileAnalysis, ApiCall
 
@@ -164,13 +165,14 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self._attribute_append_tuple_conflicts = set()
         self._subscripted_import_attribute_receivers = set()
         self.external_method_overrides = {}
+        visitor = proxy(self)
         self._mapping_facts = MappingFacts(
-            self._mapping_binding,
+            WeakCallback(self._mapping_binding),
             lambda node: FunctionId(
-                self.module_name or "", self._local_lambda_key(node)),
-            lambda name: self.current_scope().lookup(
+                visitor.module_name or "", visitor._local_lambda_key(node)),
+            lambda name: visitor.current_scope().lookup(
                 name, skip_parent_classes=True),
-            self._expression_python_shape)
+            WeakCallback(self._expression_python_shape))
         self._mapping_edges = []
         self._mapping_local_names = {}
         self._mapping_blocked_names = set()
@@ -184,6 +186,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self._result_call_guards = {}
         self._result_aliases = {}
         self._result_consumers = []
+        self._result_links = {}
         self.result_imports = set()
         self._shadowed_functions = frozenset()
         self.invalid_result_calls = frozenset()

@@ -67,6 +67,16 @@ class MethodReference:
     method: str = ""
     origins: tuple = ()
     capture: tuple = field(default=(), compare=False)
+    read: object = field(default=None, compare=False)
+
+
+## An extraction that must be validated when its defining closure executes.
+## 在定义它的闭包执行时验证方法提取操作。
+@dataclass(eq=False)
+class MethodRead:
+    reference: MethodReference
+    observed: bool = False
+    valid: bool = True
 
 
 ## String value carried by a lexical binding, including a deferred free read.
@@ -114,6 +124,9 @@ class DeclaredMember:
     read: MemberRead = None
     capture: tuple = field(default=(), compare=False)
     declaration: ast.Call = field(default=None, compare=False)
+    instance: ClassValue = None
+    result_owner: str = ""
+    producer: tuple = ()
 
 
 ## An alias of an object's member dictionary.
@@ -128,6 +141,7 @@ class MemberNamespace:
 @dataclass(frozen=True)
 class BuiltinValue:
     kind: str
+    guarded_items: tuple = ()
 
 
 ## Mutations made by a directly invoked local closure.
@@ -141,6 +155,8 @@ class ClosureEffects:
     scope_id: int
     positional: tuple
     defaults: tuple
+    inputs: tuple = ()
+    returns: tuple = ()
 
 
 ## Transient facts accumulated while visiting a deferred lexical body.
@@ -155,6 +171,9 @@ class _Body:
     captures: set = field(default_factory=set)
     reads: list = field(default_factory=list)
     forwarded: set = field(default_factory=set)
+    saved_fields: dict = field(default_factory=dict)
+    inputs: dict = field(default_factory=dict)
+    returns: set = field(default_factory=set)
 
     ## Forward each distinct import observation once across repeated wrapper calls.
     ## 在重复的包装函数调用中只转发一次相同的导入读取。
@@ -431,6 +450,8 @@ class LocalInheritanceMixin:
         self._inheritance_expressions = {}
         self._inheritance_elements = {}
         self._inheritance_writes = set()
+        self._instance_fields = {}
+        self._field_producers = {}
         self._inheritance_lexical = {}
         self._inheritance_bodies = []
         self._inheritance_paths = []
@@ -543,6 +564,8 @@ class LocalInheritanceMixin:
             return self._inheritance_expressions.get(node, ())
         kinds = {ast.Dict: "dict", ast.List: "list", ast.Set: "set", ast.Tuple: "tuple"}
         if type(node) in kinds:
+            if node in self._inheritance_expressions:
+                return self._inheritance_expressions[node]
             return (BuiltinValue(kinds[type(node)]),)
         return ()
 
@@ -561,6 +584,11 @@ class LocalInheritanceMixin:
         if name == "__class__" and isinstance(value, ClassValue) and value.construction:
             return ClassValue(value.class_key)
         if isinstance(value, ClassValue):
+            if value.construction and self._instance_fields:
+                member = self._instance_fields.get((value, name))
+                if member is not None and not self._member_was_changed(
+                        ClassValue(value.class_key), name):
+                    return member
             return self._class_attribute_value(value, name)
         return None
 
@@ -707,6 +735,7 @@ class LocalInheritanceMixin:
             elements.append(self._inheritance_assignment_value(item))
         if any(values or children for values, children in elements):
             self._inheritance_elements[node] = tuple(elements)
+            self._guard_container_items(node, elements)
 
     visit_List = visit_Tuple = visit_Set = visit_Dict = visit_Starred = _visit_inheritance_literal
 
@@ -717,7 +746,7 @@ class LocalInheritanceMixin:
     #  @return Direct values and captured positional elements, if present.
     def _inheritance_assignment_value(self, value):
         values = self._inheritance_values(value)
-        if not any(values) and self._result_call_guards:
+        if not any(values) and (self._inheritance_bodies or self._result_call_guards):
             values = self._result_origins(value) or values
         if len(values) == 1 and isinstance(values[0], ImportedBase):
             values = (self._defer_import(value, values[0]),)
@@ -728,7 +757,12 @@ class LocalInheritanceMixin:
                 attribute = receivers[0]
                 origins = self._member_origins(attribute, value.attr)
                 if len(origins) == 1 and isinstance(origins[0], ImportedBase):
-                    values = (MethodReference(attribute, value.attr, origins),)
+                    ref = MethodReference(attribute, value.attr, origins)
+                    if self._inheritance_bodies and self._receiver_capture(ref):
+                        read = MethodRead(ref)
+                        self._inheritance_bodies[-1].reads.append(read)
+                        ref = replace(ref, read=read)
+                    values = (ref,)
         return values, self._inheritance_elements.get(value, ())
 
     ## Bind a visited assignment target to the captured RHS identity.
@@ -742,7 +776,7 @@ class LocalInheritanceMixin:
         values, elements = rhs
         if isinstance(target, ast.Name):
             self._set_inheritance_values(target.id, values)
-            if self._result_call_guards:
+            if values:
                 self._remember_result_alias(target, values)
             if len(values) == 1:
                 self._remember_import_alias(target, values[0])
@@ -756,6 +790,8 @@ class LocalInheritanceMixin:
                         path.aliases[target.id] = path.aliases.get(value.id, value.id)
             if isinstance(value, (ast.List, ast.Tuple, ast.Dict, ast.Set)):
                 self._inheritance_escape(value)
+        elif isinstance(target, ast.Attribute) and self._bind_instance_field(target, value, values):
+            return
         elif (isinstance(target, (ast.Tuple, ast.List)) and values
               and all(isinstance(v, GuardedResult) for v in values)):
             for child in target.elts:
@@ -921,6 +957,10 @@ class LocalInheritanceMixin:
         self.visit(node.func)
         record = self._pending_member_calls.pop(node, None)
         if record is not None:
+            if self._inheritance_bodies or self._result_call_guards:
+                origins = self._result_origins(node.func)
+                if origins:
+                    self._result_consumers.append((record, tuple(v.position for v in origins)))
             self._snapshot_inheritance_member(node, record)
             self._defer_inheritance_member(record)
         if isinstance(node.func, ast.Lambda):
@@ -928,14 +968,17 @@ class LocalInheritanceMixin:
         receiver = node.func.value if isinstance(node.func, ast.Attribute) else None
         receivers = self._inheritance_values(receiver) if receiver is not None else ()
         mutation = self._attribute_mutation(node, native)
+        local_call = any(isinstance(callee, ClosureEffects) for callee in callees)
         arguments = []
         for arg in node.args:
             self.visit(arg)
-            arguments.append(self._inheritance_values(arg))
+            values = self._inheritance_values(arg)
+            arguments.append(values or (self._result_origins(arg) if local_call else ()))
         keywords = []
         for keyword in node.keywords:
             self.visit(keyword)
-            keywords.append(self._inheritance_values(keyword.value))
+            values = self._inheritance_values(keyword.value)
+            keywords.append(values or (self._result_origins(keyword.value) if local_call else ()))
         if (record is not None and len(callees) == 1 and isinstance(callees[0], ClassValue)
                 and callees[0].construction is None):
             # The callee is fixed before argument evaluation, but its hooks can still change.
@@ -968,6 +1011,8 @@ class LocalInheritanceMixin:
                 if any(isinstance(arg, ast.Starred) for arg in node.args):
                     actuals[None] = ()
                 self._apply_inheritance_closure(callee, actuals)
+                if callee.inputs or callee.returns:
+                    self._link_result_guards(node, callee, actuals)
         if callees and all(isinstance(callee, ClosureEffects) for callee in callees):
             return
         args = [*node.args, *(item.value for item in node.keywords)]
@@ -1105,6 +1150,15 @@ class LocalInheritanceMixin:
             return self._inheritance_binding_values(name, scope.receiver_binding(name), scope)
 
         for index in callee.reads:
+            if isinstance(index, MethodRead):
+                capture = self._receiver_capture(index.reference)
+                if (self._inheritance_bodies and capture[0] in scopes
+                        and capture[0] not in (callee.scope_id, id(self.current_scope()))):
+                    self._inheritance_bodies[-1].reads.append(index)
+                    continue
+                index.observed = True
+                index.valid &= self._valid_method_reference(index.reference, bindings)
+                continue
             if isinstance(index, ImportRead):
                 self._observe_import(index, bindings)
                 continue
@@ -1428,6 +1482,17 @@ class LocalInheritanceMixin:
                     record["constructor_base"] = path
                 continue
             selection = record.pop("_selected_member", None)
+            for receiver in receivers:
+                if (isinstance(receiver, DeclaredMember) and receiver.instance
+                        and (receiver.producer in self.invalid_result_calls
+                             or receiver.read and not receiver.read.valid)):
+                    origins = (None,)
+                if isinstance(receiver, MethodReference) and receiver.read:
+                    read = receiver.read
+                    if not read.valid or (not read.observed and not self._valid_method_reference(
+                            read.reference)):
+                        origins = (None,)
+                        selection = None
             key = record.pop("_selection_key", None)
             record.pop("_selection_name", None)
             if invoked is None:
@@ -1472,6 +1537,16 @@ class LocalInheritanceMixin:
                                  or self._observed_paths(field, "__new__") == (field.path,))):
                         record["member_result"] = expected + "." + method
         for position, value in self._member_assignments.items():
+            if value.instance and (value.producer in self.invalid_result_calls
+                                   or value.read and not value.read.valid):
+                self.invoked_aliases[position] = (None,)
+                continue
+            if value.result_owner:
+                self.member_results[position] = value.result_owner, False, (value.origin.path,)
+                continue
+            if value.instance and value.origin.read and value.origin.read.observed:
+                self.invoked_aliases[position] = self._observed_paths(value.origin, "__call__")
+                continue
             selectors = self._member_receiver_dependencies((value,), patches)
             if (selectors is not None
                     and self._valid_inheritance_origin(value.origin, "__new__", patches)):
@@ -1490,6 +1565,8 @@ class LocalInheritanceMixin:
         self._inheritance_expressions.clear()
         self._inheritance_elements.clear()
         self._inheritance_classes.clear()
+        self._instance_fields.clear()
+        self._field_producers.clear()
         self._inheritance_writes.clear()
 
     ## Evaluate defaults in order before moving on to parameter annotations.
@@ -1565,7 +1642,8 @@ class LocalInheritanceMixin:
         scope = self.current_scope()
         self._inheritance_bodies.append(
             _Body(scope, self._inheritance_writes, tuple(arg.arg for arg in args),
-                  tuple(defaults.items())))
+                  tuple(defaults.items()), saved_fields=self._instance_fields))
+        self._instance_fields = {}
         self._inheritance_writes = self._inheritance_writes.copy()
         for name, values in defaults.items():
             self._set_inheritance_values(name, self._captured_receivers(values, scope, name))
@@ -1576,14 +1654,15 @@ class LocalInheritanceMixin:
     #  @return Observed closure effects or None for an independent body.
     def _leave_inheritance_body(self):
         body = self._inheritance_bodies.pop()
+        self._instance_fields = body.saved_fields
         writes = frozenset((owner, name)
                            for owner, name in self._inheritance_writes - body.saved_writes
                            if not isinstance(owner, ClassValue) or not owner.capture)
         self._inheritance_writes = body.saved_writes
-        if writes or body.rebinds or body.captures or body.reads:
+        if writes or body.rebinds or body.captures or body.reads or body.inputs or body.returns:
             return ClosureEffects(writes, frozenset(body.rebinds), frozenset(body.captures),
                                   tuple(body.reads), id(body.scope), body.positional,
-                                  body.defaults)
+                                  body.defaults, tuple(body.inputs.items()), tuple(body.returns))
         return None
 
     ## Invalidate names written or deleted by unsupported assignments.

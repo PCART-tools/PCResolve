@@ -254,6 +254,81 @@ def test_named_result_alias_keeps_the_producer_guard(tmp_path):
     assert calls["item.copy"].top_library == refs["item"].top_library == "unknown"
 
 
+@pytest.mark.parametrize("store, read", [
+    ("[api.svd(data)[0], other.Widget()]", "0"),
+    ("(api.svd(data)[0], other.Widget())", "-2"),
+    ("{'entry': api.svd(data)[0], 'rest': other.Widget()}", "'entry'"),
+])
+def test_container_read_retains_the_selected_guard(tmp_path, store, read):
+    calls, refs = _analyze(tmp_path, f"""
+        import scipy.linalg as api
+        import other
+        def run():
+            items = {store}
+            x = items[{read}]
+            x.copy()
+            items[{read}].sum()
+    """, "import replacement as api\nrun()")
+    assert calls["x.copy"].top_library == refs["x"].top_library == "unknown"
+    assert calls[f"items[{read}].sum"].top_library == "unknown"
+
+
+def test_unrelated_container_slots_remain_independent(tmp_path):
+    calls, _ = _analyze(tmp_path, """
+        import scipy.linalg as api
+        import json
+        def run():
+            slots = [api.svd(data)[0], json.dumps(42)]
+            keep = slots[1]
+            keep.strip()
+            discard = slots[0]
+            discard.copy()
+            [elem.copy() for elem in [api.svd(data)[0]]]
+    """, "import replacement as api\nrun()")
+    assert calls["keep.strip"].top_library == "python"
+    assert calls["discard.copy"].top_library == calls["elem.copy"].top_library == "unknown"
+
+
+@pytest.mark.parametrize("timeline, expected", [
+    ("run()\nimport replacement as codec", "python"),
+    ("import replacement as codec\nrun()", "unknown"),
+])
+def test_result_contract_crosses_local_return_and_argument_edges(tmp_path, timeline, expected):
+    calls, refs = _analyze(tmp_path, """
+        import json as codec
+        import json as stable
+        def make():
+            return codec.dumps(42)
+        def consume(x, keep):
+            x.strip()
+            keep.lower()
+        def run():
+            value = make()
+            value.upper()
+            make().strip()
+            consume(keep=stable.dumps(42), x=codec.dumps(42))
+    """, timeline)
+    assert calls["value.upper"].top_library == expected
+    assert calls["make().strip"].top_library == expected
+    assert calls["x.strip"].top_library == expected
+    assert calls["keep.lower"].top_library == "python"
+    if expected == "unknown":
+        assert refs["value"].top_library == refs["x"].top_library == expected
+
+
+@pytest.mark.parametrize("producer", ["make", "wrapper"])
+def test_result_guard_reaches_module_level_consumers(tmp_path, producer):
+    calls, refs = _analyze(tmp_path, """
+        import json as codec
+        def make():
+            return codec.dumps(42)
+        def wrapper():
+            return make()
+    """, f"import replacement as codec\nx = {producer}()\nx.strip()\n{producer}().lower()")
+    assert calls["x.strip"].top_library == refs["x"].top_library == "unknown"
+    assert calls[f"{producer}().lower"].top_library == "unknown"
+
+
 def test_enclosing_scope_and_different_members_of_one_library(tmp_path):
     calls, _ = _analyze(tmp_path, """
         def outer():

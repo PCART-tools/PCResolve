@@ -6,12 +6,15 @@ import ast
 from dataclasses import replace
 
 from pcresolve.ownership.collect.local_class_facts import (
-    BuiltinValue, ClassValue, DeclaredMember, ImportedBase, InheritedAttribute,
+    BuiltinValue, ClassValue, DeclaredMember, GuardedResult, ImportedBase, InheritedAttribute,
     MemberNamespace, MemberRead, ParentRead, SelectorKey, _LOOKUP_HOOKS, _literal_name,
-    _may_be_patched,
+    _attribute_root, _may_be_patched,
 )
-from pcresolve.ownership.ownership_contracts import _match_result_owner, _result_tuple_fields
+from pcresolve.ownership.ownership_contracts import (
+    _match_result_item_owner, _match_result_owner, _result_tuple_fields,
+)
 from pcresolve.ownership.scope import SCOPE_FUNCTION
+from pcresolve.ownership.sources import CallResult
 
 
 ## Bind a single selector argument by position or keyword.
@@ -33,6 +36,92 @@ def _selection_argument(node, parameter=None):
 ## Resolve direct declarations and proven selections during the ownership visit.
 ## 在归属访问期间解析直接声明和有依据的成员选择。
 class DeclaredMemberMixin:
+    ## Store an import-backed value on one ordinary, locally constructed object.
+    ## 按构造位置记录普通本地实例中来自导入调用的属性值。
+    #
+    #  @param target Attribute store after the previous value was invalidated.
+    #  @param expr Evaluated right-hand expression.
+    #  @param values Lexical identities captured from that expression.
+    #  @return Whether the store has a unique supported receiver and producer.
+    def _bind_instance_field(self, target, expr, values):
+        if not self._inheritance_classes or not isinstance(target.value, ast.Name):
+            return False
+        owners = self._inheritance_values(target.value)
+        if len(owners) != 1 or not isinstance(owners[0], ClassValue):
+            return False
+        owner = owners[0]
+        name = target.attr
+        if not isinstance(owner.construction, ast.Call) or name.startswith("__"):
+            return False
+        for parent in self._class_lineage(owner.class_key):
+            cls = self._inheritance_classes[parent.class_key]
+            if (cls.bases or name in cls.members or "__slots__" in cls.members
+                    or not cls.members.isdisjoint(_LOOKUP_HOOKS | {"__setattr__", "__new__"})):
+                return False
+        read = None
+        if owner.capture and self._inheritance_bodies:
+            read = MemberRead(replace(owner, construction=owner.capture[2]), name, "")
+        if len(values) == 1 and isinstance(values[0], DeclaredMember) and values[0].instance:
+            member = replace(values[0], instance=owner, class_key=owner.class_key, name=name)
+        else:
+            member = self._instance_field_source(owner, name, expr, values)
+        if not member:
+            return False
+        if read:
+            self._inheritance_bodies[-1].reads.append(read)
+            member = replace(member, read=read)
+        self._instance_fields[owner, name] = member
+        return True
+
+    ## Recover a field producer from the original call or its lexical alias.
+    ## 通过原调用或其词法别名取得字段值来源。
+    #
+    #  @param owner Constructed local instance.
+    #  @param name Field being assigned.
+    #  @param expr Right-hand expression.
+    #  @param values Captured lexical values for the expression.
+    #  @return A field with its exact producer or None for an ambiguous source.
+    def _instance_field_source(self, owner, name, expr, values):
+        indexed = isinstance(expr, ast.Subscript)
+        call = expr.value if indexed else expr
+        item_owner = None
+        if isinstance(call, ast.Call) and isinstance(_attribute_root(call.func), ast.Name):
+            position = call.lineno, call.col_offset
+        elif isinstance(expr, ast.Name):
+            binding, scope = self._inheritance_binding(expr.id)
+            if self._inheritance_bodies and scope is not self._inheritance_bodies[-1].scope:
+                return None
+            source = binding.source if binding else None
+            if isinstance(source, CallResult):
+                position = source.call_lineno, source.call_col_offset
+            elif (isinstance(source, str) and len(values) == 1
+                  and isinstance(values[0], GuardedResult)):
+                position = values[0].position
+                item_owner = source
+                indexed = True
+            else:
+                return None
+        else:
+            return None
+        producer = self._field_producers.get(position)
+        if not producer:
+            return None
+        node, origin = producer
+        path = origin.path
+        if ("." not in path or path.startswith("builtins.") or path in self._shadowed_functions
+                or _result_tuple_fields(path, True, self._tuple_layouts)
+                or _may_be_patched(path, "__call__", self._inheritance_import_patches())):
+            return None
+        match = _match_result_item_owner if indexed else _match_result_owner
+        result = match(None, None, path)
+        if indexed and (not result or item_owner and item_owner != result):
+            return None
+        if result or origin.read:
+            self._guard_result_import(node, origin)
+        return DeclaredMember(
+            owner.class_key, name, origin, True, instance=owner,
+            result_owner=result or "", producer=position)
+
     ## Capture a declaration backed by the actual import at the assignment.
     ## 用赋值位置的真实导入绑定记录类成员声明。
     #
@@ -352,8 +441,11 @@ class DeclaredMemberMixin:
                 for name in (None, method, "__class__", "__getattribute__"))
                 or _may_be_patched(origin.path, method, self._inheritance_import_patches())):
             return (None,)
-        if isinstance(value, DeclaredMember) and not value.typed:
-            return (origin, None)
+        if isinstance(value, DeclaredMember):
+            if value.result_owner:
+                return (value.result_owner,)
+            if not value.typed:
+                return (origin, None)
         return (origin,)
 
     ## Recheck a free receiver or default parameter at invocation.
@@ -390,7 +482,9 @@ class DeclaredMemberMixin:
                 if not self._valid_inheritance_origin(base, value.name, patches):
                     return None
             elif isinstance(value, DeclaredMember):
-                if value.read and not value.read.valid:
+                if value.result_owner:
+                    selectors += (value.origin.path,)
+                if not value.instance and value.read and not value.read.valid:
                     return None
                 if value.lookup_index < 0:
                     continue

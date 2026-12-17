@@ -13,9 +13,10 @@ from copy import deepcopy
 from functools import partial
 from types import FunctionType, MemberDescriptorType, MethodType
 
-from pcresolve.ownership.call_graph import FunctionId
 from pcresolve.ownership.collect.single_file import SingleFileAnalyzer
-from pcresolve.ownership.fact_versions import FactStructure, VersionedDict, VersionedList
+from pcresolve.ownership.fact_versions import (
+    FactStructure, VersionedDict, VersionedList, WeakCallback,
+)
 
 
 ## Explicit reusable facts collected by one source-file visitor.
@@ -224,7 +225,7 @@ def _slot_values(value):
 def _is_callback(value):
     # Arbitrary executable callbacks are not source facts. Known observer
     # callbacks are rebuilt from the recorded fact graph during cloning.
-    return isinstance(value, (FunctionType, MethodType, partial))
+    return isinstance(value, (FunctionType, MethodType, partial, WeakCallback))
 
 
 ## Build a deepcopy memo that preserves every AST node identity.
@@ -368,8 +369,8 @@ def _reattach_fact_callbacks(root,
         if parent is None:
             continue
         if isinstance(container, (VersionedDict, VersionedList)):
-            container._changed = parent._notify
-            container._adopt = parent._adopt
+            container._changed = WeakCallback(parent._notify)
+            container._adopt = WeakCallback(parent._adopt)
     for is_root, owner, child in fact_edges:
         parent = root if is_root else owner
         if isinstance(parent, FactStructure):
@@ -442,16 +443,7 @@ def clone_source_facts(source_facts, document,
     versioned_edges = deepcopy(source_facts.versioned_edges, memo)
     _reattach_fact_callbacks(copied, copied_structures, fact_edges, versioned_edges)
 
-    # Rebind query callbacks to this fresh visitor.
-    # 将查询回调重新绑定到当前新访问器。
-    copied._analysis_budget = budget
-    facts = copied._mapping_facts
-    facts.lookup = copied._mapping_binding
-    facts.lambda_identity = lambda node: FunctionId(
-        copied.module_name or '', copied._local_lambda_key(node))
-    facts.mutable_lookup = lambda name: copied.current_scope().lookup(
-        name, skip_parent_classes=True)
-    facts.python_shape = copied._expression_python_shape
+    # The fresh visitor already owns its query callbacks and current budget.
     if budget is not None:
         budget.checkpoint(force=True)
     return copied

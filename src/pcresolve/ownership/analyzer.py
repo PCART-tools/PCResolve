@@ -28,6 +28,7 @@ from pcresolve.ownership.resolve.project_result_binding import ProjectResultBind
 from pcresolve.ownership.resolve.project_source_tracing import ProjectSourceTracingMixin
 from pcresolve.ownership.diagnostics import Diagnostic, FILE_READ_ERROR, SYNTAX_ERROR, ENCODING_ERROR
 from pcresolve.ownership.ir import SymbolProvenance
+from pcresolve.ownership.fact_versions import WeakCallback
 from pcresolve.ownership.collect.single_file import SingleFileAnalyzer
 from pcresolve.ownership.sources import (
     CallResult, ParameterSource, SourceSet, normalize_source, source_display,
@@ -196,15 +197,15 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
         self._ownership_proof_budget = OwnershipProofBudget()
         self._initial_constructor_only_fields = None
         self._source_resolver = SourceSetResolver(
-            top_source_cb=self._top_source,
-            cg_return_cb=self._lookup_cg_return_source,
-            known_local_cb=self._is_known_local_symbol,
-            resolve_structured_cb=self._resolve_structured_source,
+            top_source_cb=WeakCallback(self._top_source),
+            cg_return_cb=WeakCallback(self._lookup_cg_return_source),
+            known_local_cb=WeakCallback(self._is_known_local_symbol),
+            resolve_structured_cb=WeakCallback(self._resolve_structured_source),
             dedupe_cb=self._dedupe_list,
             is_import_origin_cb=_is_import_origin)
         self._pipeline = ClassificationPipeline(
-            origin_candidates_cb=self._origin_candidates,
-            is_direct_import_cb=self._is_direct_import_base,
+            origin_candidates_cb=WeakCallback(self._origin_candidates),
+            is_direct_import_cb=WeakCallback(self._is_direct_import_base),
             dedupe_cb=self._dedupe_list)
 
     ## Return constructor-only field names for the active run.

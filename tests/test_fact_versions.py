@@ -2,6 +2,8 @@
 #  Structural mutation generations preserve ordered collection behavior.
 
 from copy import deepcopy
+import sys
+import weakref
 
 import pytest
 
@@ -51,6 +53,21 @@ def test_list_mutations_preserve_values_and_advance_generation(operation):
     operation(watched)
     assert watched == plain
     assert watched.version > 0 and changes
+
+
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="Requires reference counting")
+def test_retained_child_does_not_keep_obsolete_index_alive():
+    module = ModuleCallGraph('main')
+    graph = ProjectCallGraph({'main': module})
+    graph.modules['same'] = module
+    owner = weakref.ref(graph)
+    version = graph.version
+    module.functions['f'] = None
+    assert graph.version == version + 1
+    del graph
+    assert owner() is None
+    module.functions['g'] = None
+    assert 'g' in module.functions
 
 
 def test_deepcopy_rebinds_nested_change_observers():

@@ -6,7 +6,7 @@ import ast
 from dataclasses import replace
 
 from pcresolve.ownership.collect.local_class_facts import (
-    GuardedResult, ImportedBase, ImportRead, InheritedAttribute, _attribute_root,
+    BuiltinValue, GuardedResult, ImportedBase, ImportRead, InheritedAttribute, _attribute_root,
     _may_be_patched, merge_values,
 )
 from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_MODULE
@@ -112,6 +112,55 @@ class DeferredImportMixin:
             paths.append(None if _may_be_patched(path, member, patches) else path)
         return tuple(dict.fromkeys(paths))
 
+    ## Retain guarded producers for exact literal slots in evaluation order.
+    ## 按求值顺序为字面量容器的确定位置保留生产调用。
+    #
+    #  @param node Container visited by the ownership collector.
+    #  @param elements Values captured as the collector visited each element.
+    #  @return None.
+    def _guard_container_items(self, node, elements):
+        if isinstance(node, ast.Dict):
+            if not all(isinstance(k, ast.Constant) for k in node.keys):
+                return
+            entries = zip((k.value for k in node.keys), elements[1::2])
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            if any(isinstance(e, ast.Starred) for e in node.elts):
+                return
+            entries = enumerate(elements)
+        else:
+            return
+        items = {}
+        for key, (values, _) in entries:
+            guards = tuple(v for v in values if isinstance(v, GuardedResult))
+            if guards:
+                items[key] = guards
+                if not isinstance(node, ast.Dict):
+                    items[key - len(elements)] = guards
+            else:
+                items.pop(key, None)
+        if items:
+            kind = self._inheritance_values(node)[0].kind
+            self._inheritance_expressions[node] = (BuiltinValue(kind, tuple(items.items())),)
+
+    ## Link argument dependencies and specialize returned parameters for this call only.
+    ## 关联实参与形参的证据，并按当前调用替换返回值中的形参。
+    #
+    #  @param node Local call expression.
+    #  @param callee Lexical function summary.
+    #  @param actuals Evaluated arguments keyed by formal name.
+    #  @return None.
+    def _link_result_guards(self, node, callee, actuals):
+        inputs = {}
+        for name, param in callee.inputs:
+            values = tuple(v for v in actuals.get(name, ()) if isinstance(v, GuardedResult))
+            inputs[param] = values
+            for v in values:
+                self._result_links.setdefault(v.position, set()).add(param.position)
+        result = tuple(dict.fromkeys(
+            value for origin in callee.returns for value in inputs.get(origin, (origin,))))
+        if result:
+            self._inheritance_expressions[node] = result
+
     ## Keep the producer when a receiver, indexed item or chained result becomes a bare owner.
     ## 接收者、索引元素或链式结果简化为归属名称后，仍保留其生产调用。
     #
@@ -120,16 +169,42 @@ class DeferredImportMixin:
     def _result_origins(self, expr):
         while isinstance(expr, (ast.Attribute, ast.Subscript, ast.Call, ast.NamedExpr)):
             if isinstance(expr, ast.Call):
+                returned = self._inheritance_expressions.get(expr)
+                if returned:
+                    return tuple(v for v in returned if isinstance(v, GuardedResult))
                 position = expr.lineno, expr.col_offset
+                if self._inheritance_bodies and position not in self._result_call_guards:
+                    # A literal item or argument can be read before assignment tracing.
+                    self._result_import_path(expr)
                 if position in self._result_call_guards:
                     return (GuardedResult(position),)
                 expr = expr.func
+            elif isinstance(expr, ast.Subscript):
+                key = self._get_slice(expr.slice)
+                guards = tuple(
+                    guard for container in self._inheritance_values(expr.value)
+                    if isinstance(container, BuiltinValue)
+                    for index, values in container.guarded_items if index == key
+                    for guard in values)
+                if guards:
+                    return guards
+                expr = expr.value
             else:
                 expr = expr.value
         if isinstance(expr, ast.Name):
-            binding, _ = self._inheritance_binding(expr.id)
+            binding, scope = self._inheritance_binding(expr.id)
             if binding and binding.inheritance_values:
                 return tuple(v for v in binding.inheritance_values if isinstance(v, GuardedResult))
+            if binding and binding.binding_kind == "parameter" and self._inheritance_bodies:
+                body = self._inheritance_bodies[-1]
+                if scope is body.scope:
+                    param = body.inputs.get(expr.id)
+                    if param is None:
+                        param = GuardedResult(("parameter", self._binding_key(binding)))
+                        body.inputs[expr.id] = param
+                        key = binding.lineno, binding.col_offset, expr.id
+                        self._result_aliases[key] = (param.position,)
+                    return (param,)
         return ()
 
     ## Link a symbol record to the guarded results in its lexical binding.
@@ -150,10 +225,12 @@ class DeferredImportMixin:
     #  @param location Mutable call metadata.
     #  @return None.
     def _defer_import_call(self, node, location):
-        if not self._inheritance_bodies or not isinstance(node.func, (ast.Name, ast.Attribute)):
+        if not isinstance(node.func, (ast.Name, ast.Attribute)):
+            return
+        if not self._inheritance_bodies and not self._inheritance_classes:
             return
         position = node.lineno, node.col_offset
-        if isinstance(node.func, ast.Attribute):
+        if self._inheritance_bodies and isinstance(node.func, ast.Attribute):
             receiver = node.func.value
             if isinstance(receiver, ast.Call):
                 if (receiver.lineno, receiver.col_offset) in self._import_calls:
@@ -174,6 +251,8 @@ class DeferredImportMixin:
             return
         origin = self._defer_import(
             node.func, values[0], local=position in self._result_call_guards)
+        if self._inheritance_classes:
+            self._field_producers[position] = node, origin
         if origin.read:
             if origin.read is values[0].read and _may_be_patched(
                     origin.path, "__call__", self._inheritance_import_patches()):
@@ -256,6 +335,14 @@ class DeferredImportMixin:
             if _may_be_patched(origin.path, "__call__", patches):
                 invalid.add(position)
         self.invalid_result_calls = frozenset(invalid)
+        # Parameter links can include recursion. Process each invalid dependency once.
+        pending = list(invalid)
+        while pending:
+            for dependent in self._result_links.get(pending.pop(), ()):
+                if dependent not in invalid:
+                    invalid.add(dependent)
+                    pending.append(dependent)
+        self._result_links.clear()
         for record, producers in self._result_consumers:
             if not invalid.isdisjoint(producers):
                 record.update(top="unknown", chain=["unknown"],
