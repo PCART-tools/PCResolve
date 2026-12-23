@@ -10,7 +10,7 @@
 
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Union
 
 
@@ -157,6 +157,9 @@ class CallResult:
     #  - DerivedResult: structured semantics carrying operands for cross-file
     #    resolution (e.g. element-derived, attribute-derived).
     result_source: "Optional[SourceLike]" = None
+    ## Per-position sources are separate from the owner of the tuple itself.
+    ## 各位置的来源独立于元组自身的归属。
+    tuple_fields: "Optional[TupleSource]" = field(default=None, repr=False)
 
 
 ## Structured result-object source carrying operands for cross-file resolution.

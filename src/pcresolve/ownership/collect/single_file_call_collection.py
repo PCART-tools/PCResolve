@@ -25,6 +25,7 @@ from pcresolve.facts.program_facts import SourceSpan
 from pcresolve.ownership.scope import (
     SCOPE_CLASS, SCOPE_COMPREHENSION, SCOPE_FUNCTION, SCOPE_MODULE,
 )
+from pcresolve.ownership.collect.local_class_facts import ClassValue, ImportedBase
 from pcresolve.ownership.collect.single_file_assignment import _builtin_value_source
 from pcresolve.ownership.collect.single_file_builtins import _is_unshadowed_builtin_call
 from pcresolve.ownership.collect.single_file_source_resolution import (
@@ -59,6 +60,13 @@ class SingleFileCallCollectionMixin:
         location = self._call_location(node, func_name, parameters)
         self._snapshot_super_base_path(node, base, location)
         self._snapshot_call_assignment(func_name, location)
+        self._defer_import_call(node, location)
+        # Chained call records precede the visit that binds their inner receiver.
+        # 链式调用记录早于其内部接收者的求值，待接收者访问后补充证据。
+        tracked = self._inheritance_classes and isinstance(node.func, (ast.Attribute, ast.Name))
+        if (tracked or self._inheritance_bodies or self._result_call_guards
+                or "function_local_member" in location):
+            location["_pending_receiver"] = node
         # Classify known Python-owned calls before deferred structured sources.
         # 先处理已知属于 Python 的调用，再处理需要延后解析的结构化来源。
         if direct_name and _is_unshadowed_builtin_call(self, node):
@@ -304,13 +312,36 @@ class SingleFileCallCollectionMixin:
                 or not isinstance(receiver.func, ast.Name)
                 or receiver.func.id != "super"
                 or receiver.args or receiver.keywords
-                or not _is_unshadowed_builtin_call(self, receiver)
                 or scope.kind != SCOPE_FUNCTION
                 or scope.parent is None
                 or scope.parent.kind != SCOPE_CLASS
                 or not self._super_base_path_stack):
             return
-        base_path, decorator_module = self._super_base_path_stack[-1]
+        base_path, decorator_module, lexical = self._super_base_path_stack[-1]
+        if self._native_callable_name(receiver.func) != "super":
+            location["function_local_member"] = (None,), base.method
+            location["_inheritance_receiver_values"] = ()
+            return
+        if lexical:
+            key = self._inheritance_class_key(scope.parent)
+            cls = self._inheritance_classes.get(key)
+            if cls is None:
+                origins = (None,)
+            elif cls.parent_key is not None:
+                parent = ClassValue(cls.parent_key)
+                origins = self._inheritance_member(parent, base.method)
+                if origins and all(isinstance(origin, ImportedBase) for origin in origins):
+                    origins = self._external_member_paths(cls, base.method)
+                location["_super_parent"] = parent
+                location["indirect_super"] = True
+                caller = cls.methods.get(scope.name)
+                if caller is not None and caller.descriptor in ("instance", "classmethod"):
+                    caller.calls.add((cls.parent_key, base.method))
+            else:
+                origins = self._external_member_paths(cls, base.method)
+            location["function_local_member"] = origins, base.method
+            location["_inheritance_receiver_values"] = ()
+            return
         location["super_base_path"] = base_path
         location["super_decorator_module"] = decorator_module
 
@@ -442,6 +473,9 @@ class SingleFileCallCollectionMixin:
         }
         record.update(location)
         self.api_calls.append(record)
+        pending = record.pop("_pending_receiver", None)
+        if pending is not None:
+            self._pending_member_calls[pending] = record
         self._collect_call_site(
             api_string, func_name, parameters, base, location)
 
@@ -838,7 +872,8 @@ class SingleFileCallCollectionMixin:
             inner_call = node.func.value
             func_top, func_name = self._resolve_func_top(inner_call.func)
             if func_top and func_top not in ("local", "python", "unknown", ""):
-                ret = _match_result_owner(func_top, func_name)
+                ret = _match_result_owner(
+                    func_top, func_name, self._result_import_path(inner_call))
                 if ret:
                     return ret
                 preserved = self._receiver_preserving_result_owner(
@@ -957,12 +992,28 @@ class SingleFileCallCollectionMixin:
         func_str, args_str = self._get_call_parts(node)
         return f"{func_str}({args_str})"
 
+    ## Keep public call lists in AST field order after evaluation-order visits.
+    ## 按求值顺序访问后，保持公开调用列表原有的 AST 字段顺序。
+    #
+    #  @param start Beginning of the leading expressions.
+    #  @param middle Beginning of the function arguments, if any.
+    #  @param end End of the arguments, before any return annotation.
+    #  @param body Beginning of the body or comprehension element.
+    #  @return None.
+    def _restore_call_order(self, start, middle, end, body):
+        if start == middle and end == body:
+            return
+        for records in (self.api_calls, self.call_site_objects):
+            records[start:] = (records[middle:end] + records[body:]
+                               + records[start:middle] + records[end:body])
+
     ## Visit a Call node and record API calls from its chained prefix calls.
     ## 访问 Call 节点并记录其链式前缀中的 API 调用。
     #
     #  @param node The Call AST node.
     #  @return None.
     def visit_Call(self, node):
+        callees = self._inheritance_values(node.func) if isinstance(node.func, ast.Name) else ()
         self._mapping_facts.call(node)
         self._collect_argparse_destination(node)
         self._collect_callback_parameter_sources(node)
@@ -1007,7 +1058,9 @@ class SingleFileCallCollectionMixin:
                 "lineno": node.lineno,
                 "col_offset": node.col_offset,
             })
-        self.generic_visit(node)
+        native = self._native_callable_name(node.func)
+        self._visit_inheritance_arguments(node, callees, native)
+        self._inheritance_constructor(node, callees, native)
 
     ## Visit an Attribute access node and record the top-level origin.
     ## 访问属性节点并记录顶层来源。

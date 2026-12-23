@@ -468,7 +468,8 @@ class SingleFileContainerShapeMixin:
                             self.symbols.get_top(receiver.callee)
                             or receiver.callee)
                 func_name = method_source.method
-        shape = _match_result_python_shape(func_top, func_name)
+        shape = _match_result_python_shape(
+            func_top, func_name, self._result_import_path(node))
         if shape is not None:
             return (shape.kind, shape.item_kind)
         if isinstance(node.func, ast.Attribute):

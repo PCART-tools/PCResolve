@@ -8,11 +8,12 @@
 
 
 import ast
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from pcresolve.ownership.call_graph import ClassSummary, FunctionId, FunctionSummary
-from pcresolve.ownership.mapping_facts import bound_names as mapping_bound_names
+from pcresolve.ownership.collect.local_class_facts import ClassValue, ImportedBase, MethodEffects
 from pcresolve.facts.program_facts import SourceSpan
+from pcresolve.facts.scope_facts import MAPPING_SCOPE, statement_scope_facts
 from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_FUNCTION, SCOPE_MODULE
 from pcresolve.ownership.sources import PythonShape, UnknownSource, make_source_set, normalize_source
 
@@ -207,6 +208,7 @@ class SingleFileDefinitionMixin:
     #  @return None; the function summary is registered with the module call graph.
     def _visit_function_def(self, node):
         facts = self._function_definition_facts(node)
+        closure_defaults, call_groups = self._visit_inheritance_function_header(node)
         self._class_receiver_stack.append(facts.receiver_name)
         self._register_function_binding(node, facts)
         self.push_scope(SCOPE_FUNCTION, node.name)
@@ -216,9 +218,21 @@ class SingleFileDefinitionMixin:
         self._caller_stack.append(function_id)
         saved_globals = self._global_names
         self._global_names = set()
-        self._mapping_local_names[id(self.current_scope())] = (
-            mapping_bound_names(node.body))
-        self.generic_visit(node)
+        scope_facts = statement_scope_facts(
+            node.body, replace(MAPPING_SCOPE, exclude_outer_declarations=False))
+        scope_id = id(self.current_scope())
+        self._inheritance_lexical[scope_id] = scope_facts
+        self._mapping_local_names[scope_id] = (
+            scope_facts.bound - scope_facts.globals - scope_facts.nonlocals)
+        self._enter_inheritance_body(node, closure_defaults)
+        method = self._enter_inheritance_method(node)
+        for statement in node.body:
+            self.visit(statement)
+        self._restore_call_order(*call_groups)
+        closure = self._leave_inheritance_body()
+        if method is not None:
+            method.closure = closure
+        self._inheritance_lexical.pop(scope_id)
 
         # Restore caller state before constructing the completed function summary.
         # 构造函数摘要前恢复调用者状态，避免函数局部状态泄漏。
@@ -232,6 +246,8 @@ class SingleFileDefinitionMixin:
         self.module_cg.functions[qualname] = summary
         self._link_method_summary(node, summary)
         self._bind_decorated_target(node.name, node.decorator_list)
+        if not node.decorator_list and closure is not None:
+            self._set_inheritance_values(node.name, (closure,))
 
     ## Compute parameter and receiver facts in the defining lexical scope.
     ## 在定义处的词法作用域中计算参数与接收者事实。
@@ -311,6 +327,8 @@ class SingleFileDefinitionMixin:
     #  @param facts Precomputed declaration facts.
     #  @return None; the callable and any mapping facts are bound in the current scope.
     def _register_function_binding(self, node, facts):
+        if self.current_scope().kind == SCOPE_CLASS:
+            self._prepare_inheritance_method(node)
         self.local.add(node.name)
         if self._class_stack:
             kwargs_name = self._constructor_kwargs_parameter(node)
@@ -499,6 +517,7 @@ class SingleFileDefinitionMixin:
             if source is not None:
                 defaults[arg.arg] = source
 
+        closure_defaults = self._visit_inheritance_parameters(node.args)
         self._class_receiver_stack.append("")
         self.push_scope(SCOPE_FUNCTION, qualname)
         for arg in positional_nodes:
@@ -516,7 +535,11 @@ class SingleFileDefinitionMixin:
         self._func_stack.append(qualname.rsplit(".", 1)[-1])
         fid = FunctionId(self.module_name or "", qualname)
         self._caller_stack.append(fid)
+        self._enter_inheritance_body(node, closure_defaults)
         self.visit(node.body)
+        closure = self._leave_inheritance_body()
+        if closure is not None:
+            self._inheritance_expressions[node] = (closure,)
         result = self.trace_source(node.body) or self.get_base(node.body)
         result = result or UnknownSource("lambda result")
 
@@ -627,14 +650,28 @@ class SingleFileDefinitionMixin:
     #  @param node The ClassDef AST node.
     #  @return None; class facts and its summary are registered with the analyzer.
     def visit_ClassDef(self, node):
-        super_base_path = self._super_base_import_path(node)
+        scope = self.current_scope()
+        supported = (scope.kind in (SCOPE_FUNCTION, SCOPE_MODULE)
+                     and not (node.keywords or node.decorator_list) and len(node.bases) <= 1)
+        super_base_path = None if supported else self._super_base_import_path(node)
+        origins = self._inheritance_values(node.bases[0]) if supported and node.bases else ()
+        if len(origins) == 1 and isinstance(origins[0], ImportedBase):
+            origins = (self._defer_import(node.bases[0], origins[0]),)
         self.local.add(node.name)
         self._bind_target_name(node.name, "local", node)
-        methods = []
-        bases = []
+        definitions = []
         for item in node.body:
             if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                methods.append(item.name)
+                definitions.append(item)
+        methods = [item.name for item in definitions]
+        local_class = None
+        imported = any(isinstance(base, ImportedBase) for base in origins)
+        parent = (len(origins) == 1 and isinstance(origins[0], ClassValue)
+                  and origins[0].construction is None)
+        if supported and (imported or parent or not node.bases):
+            local_class = self._register_inheritance_class(scope.bindings[node.name], origins)
+            local_class.methods = {item.name: MethodEffects(item) for item in definitions}
+        bases = []
         for base_node in node.bases:
             base_symbol = None
             if isinstance(base_node, ast.Name):
@@ -662,9 +699,12 @@ class SingleFileDefinitionMixin:
             super_base_path,
             'tensorflow.keras.utils'
             if super_base_path and node.decorator_list else None,
+            supported and bool(node.bases),
         ))
         self.push_scope(SCOPE_CLASS, node.name)
         self.generic_visit(node)
+        if local_class is not None:
+            self._finish_inheritance_class(local_class)
         self.pop_scope()
         self._class_stack.pop()
         self._super_base_path_stack.pop()

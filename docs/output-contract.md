@@ -127,6 +127,102 @@ unchanged files across repeated runs. It is disabled by default and does not
 reuse completed cross-file semantic results. See [Architecture](architecture.md)
 for cache invalidation and resource-check details.
 
+### Member lookup contracts
+
+When a dependency documents a lookup that returns the object registered under
+a class member's name, a caller can supply that fact for a project analysis.
+The default contract set is empty. For example, assume a library defines
+`kit.Base.catalog.pick` to return the object declared by `parts.Widget`.
+
+```python
+from pcresolve import analyze_project
+from pcresolve.ownership.ownership_contracts import MemberLookup, member_lookups
+
+rule = MemberLookup(
+    selector="kit.Base.catalog.pick",
+    constructor="parts.Widget",
+    parameter="key",
+    rename_keyword="alias",
+    max_positional=0,
+)
+with member_lookups([rule]):
+    result = analyze_project("project")
+```
+
+For a subclass declaring `item = parts.Widget()`, the contract supports
+`Box.catalog.pick(key="item").start()` as `parts.Widget.start`. The selector
+must receive one known string, either positionally or by the configured
+parameter name. Use an empty parameter for a positional-only selector.
+The selector and the key may both be saved in variables. For example,
+`pick = Box.catalog.pick` and `name = "item"` allow `pick(name).start()`
+to use the same evidence. Branches must agree on the binding. A changed
+or dynamic key cannot confirm a selection. Without a contract or independent
+type evidence, a matching declaration from the same library can supply an
+`alternatives` entry while the primary owner remains `unknown`.
+
+The time of each attribute read matters. If a function reads
+`pick = Box.catalog.pick` after another statement has replaced `pick`, the
+original lookup contract cannot justify the returned object's owner.
+A callable saved before the replacement retains its earlier binding.
+Saving only `Box.catalog` still leaves the method lookup to be checked.
+If a nested function uses the saved callable, the relevant read occurs
+when the enclosing function extracts the method. Conflicting observations
+of that read prevent the selector from confirming a result.
+
+The declaration must have at most `max_positional` positional arguments and
+no argument unpacking or `rename_keyword`. An empty rename keyword means
+the contract asserts that no keyword changes the registration name.
+Project-local imports shadowing either path block this evidence.
+
+The context replaces the active contracts and restores them on exit.
+Each `ProjectAnalyzer` snapshots the contracts at creation, including when
+`analyze_project` creates it. Reusing that analyzer preserves the same rules
+across cache hits and misses. Create a new analyzer for different rules.
+Consumers caching complete results must also separate results by contract set.
+
+### Imported function results and tuple layouts
+
+Function contracts match the full imported callable path, including through
+an alias. Receiver method contracts are tracked separately. For example,
+`matplotlib.pyplot.subplots()` returns a Python tuple. An instance method
+called `subplots` does not inherit that contract.
+
+An index, unpacking target, alias or chained method can depend on the
+contract of the call that produced its receiver. If a visible rebinding
+or replacement invalidates that contract, the dependent calls and symbol
+records lose that evidence together. Without a directly observed invocation,
+PCResolve checks the final enclosing binding before retaining the contract.
+An unresolved result can therefore remain `unknown` even when the new
+callable's import path is known.
+
+This check follows fixed positions in literal lists and tuples, constant
+keys in literal dictionaries, and elements of literal iterables in
+comprehensions. A change to one producer leaves unrelated slots intact.
+For directly resolved local functions, the check can also follow named
+and positional arguments, return values and chained calls such as
+`make().strip()`. Dynamic dispatch and arbitrary container mutations
+can leave the owner unresolved.
+
+Callers can supply positional evidence for an imported function returning
+a fixed-size tuple. For a factory whose first element always belongs to the
+factory's library and whose second element does so only with no arguments,
+use the following configuration.
+
+```python
+from pcresolve import analyze_project
+from pcresolve.ownership.ownership_contracts import TupleLayout, tuple_layouts
+
+layout = TupleLayout("kit.service.make", size=2, same_owner=(0,), default_only=(1,))
+with tuple_layouts([layout]):
+    result = analyze_project("project")
+```
+
+Positions are zero-based, distinct and in range. Unspecified positions
+remain unknown. An explicit argument disables all `default_only` positions.
+Each analyzer snapshots the active layouts at creation. A supplied layout
+overrides the built-in layout for the same path. Exiting the context restores
+the previous configuration.
+
 ### Experimental value-flow contract
 
 Experimental value-flow `calls[*].effects` can additionally contain
@@ -150,6 +246,7 @@ FlowAnalyzer(
     analysis_limits=None,
     support_source_protocols=False,
     source_store=None,
+    target_python_version=None,
 )
 FlowAnalyzer.analyze(entry, max_depth=1, max_functions=500,
                      max_call_contexts=2000, conditional_source_state=False,
@@ -170,6 +267,13 @@ proofs, and `source_store` can provide a shared source store. The boolean
 `max_class_effect_steps` bounds class-effect proof work. For `expand`,
 `preserve_lineage=True` requires `isolate=True`. Expansion returns a new
 snapshot and validates its source and contract dependencies.
+
+`target_python_version` optionally supplies the analyzed environment's Python
+version as a `(major, minor, micro)` tuple of nonnegative integers, for example
+`(3, 8, 18)`. Invalid values raise `ValueError`. It enables source binding
+analysis to select supported `sys.version_info` branches; `None` leaves them
+unresolved. See [target Python version](value-flow.md#target-python-version)
+for the supported conditions and assumptions.
 
 `FlowAnalysis.to_dict()` emits `schema_version="flow-0.2"` with `entry`,
 `inputs`, `functions`, `calls`, and `boundaries`. `find_calls()` and
@@ -397,10 +501,76 @@ guaranteed precise resolution:
   otherwise the original receiver expression is preserved while
   `top_library` carries the ownership.
 - **Local / unknown**: stays as the original expression or `local`.
-- **Zero-argument `super()` methods**: for a statically known direct single
-  external base, the hint uses the base's import path and method name
-  (e.g. `tensorflow.keras.layers.Layer.get_config`). Unsupported or ambiguous
-  inheritance and explicit `super(...)` retain the original function name.
+- **Captured imports** use the binding visible at each directly observed
+  invocation of a local function. For example, if `run()` calls `api.open()`,
+  assigning a different module to `api` after the only call to `run()` leaves
+  that call's owner and path intact. Calling `run()` on both sides of the
+  assignment can give the same source location two different owners.
+  In that case `top_library` is `unknown`, `alternatives` lists the proven
+  libraries, and `resolved_func` keeps the original expression. Different
+  paths in one library can retain that owner without choosing a path.
+  A tuple layout applies only to the imported producer that established it.
+  This analysis covers visible local calls and does not enumerate runtime
+  invocations through external callbacks.
+- **Inherited methods** can use the imported ancestor's path through a chain
+  of single-base classes defined in the same file. For a function-local
+  subclass of `requests.Session`, the calls `client.get(url)`, `Child().get(url)`
+  and `fetch(url)` after `fetch = client.get` can resolve to `requests.Session.get`.
+  Each class uses the binding in scope when its base expression is evaluated.
+  A local override or a visible write can block that member's inherited path.
+  Replacing a method after selecting it leaves a saved bound method intact.
+  Conflicting receiver bindings can yield `unknown` with candidate libraries.
+- **Local subclass construction** retains the local class as the primary owner.
+  In Python project results, `ApiCall.constructor_base` records the import path
+  of a single external ancestor when both `__new__` and `__init__` are inherited
+  through the same file's local classes. It is empty when the evidence is
+  missing or ambiguous. Local overrides, observed changes to either hook,
+  multiple inheritance, class decorators and explicit metaclasses block this
+  inference. The path identifies a candidate for inherited construction.
+  It does not prove which external methods ran or create an extra API call.
+  Schema 1.0 JSON views omit this Python-only field.
+- **Tuple and list elements** can have different owners. Unpacking a literal
+  uses each element's source in evaluation order. For an imported callable
+  with a verified tuple layout, a fixed index or unpacking position can supply
+  evidence independently of the Python tuple's owner. For example, both
+  elements of `matplotlib.pyplot.subplots()` have a Matplotlib owner. With
+  explicit arguments only the first position has a guaranteed owner in this
+  contract. A local module shadowing the import blocks the external evidence.
+- **Instance fields** can retain the source of an imported call assigned
+  to a known local instance. For example, after `box = Box()` and
+  `box.path = pathlib.Path(".")`, both `box.path.resolve()` and a call
+  through `p = box.path` can resolve to `pathlib.Path.resolve`. Evidence
+  is specific to the construction site and field. Writes through aliases,
+  deletion, unknown mutations and conflicting branches can invalidate it.
+  This rule covers ordinary storage within one execution scope. It skips
+  fields shadowed by class members, custom attribute hooks, slots and
+  classes with external bases.
+- **Declared class members** use the import binding at the declaration.
+  For `part: kit.Widget = kit.Widget()`, a read such as `Box.part`,
+  `getattr(Box, "part")`, or `vars(Box)["part"]` can resolve a following
+  `.start()` to `kit.Widget.start`. A simple local accessor can supply the same
+  evidence through its return expression. If neither a matching annotation nor
+  the class's own base identifies the imported callable as a type, the factory
+  only supplies a candidate. A visible replacement of the member or accessor
+  invalidates the corresponding read.
+  For an inherited class attribute, `Box.catalog.find("part")` can resolve
+  through the base import as `kit.Base.catalog.find`. For an instance, the
+  same inference requires the known key to match a declaration from the same
+  library, since an instance attribute may hold an unrelated object.
+  The key alone cannot prove which object the external method returns.
+  A matching declaration can supply `kit` in `alternatives` while the
+  returned object's primary owner remains `unknown`. A type annotation on
+  the receiving assignment can confirm a selection when it resolves to the
+  same imported symbol as the declaration's constructor. A simple local
+  accessor's return annotation can provide the same evidence.
+  An explicit [member lookup contract](#member-lookup-contracts) can also
+  supply the missing return semantics.
+- **Zero-argument `super()` methods** use the lexical base binding for both
+  the owner and the display path. A direct external base can produce a path
+  such as `tensorflow.keras.layers.Layer.get_config`. Through a local parent,
+  the owner can follow an imported ancestor while the display retains
+  `super().get_config`. A local implementation takes precedence. Unsupported
+  or ambiguous inheritance and explicit `super(...)` retain the original function name.
   This does not identify the method's internal defining class.
   Class decorators remain conservative, with a narrow exception for an
   import-backed `tensorflow.keras.utils.register_keras_serializable(...)`

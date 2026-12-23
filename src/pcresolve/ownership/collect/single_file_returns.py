@@ -96,6 +96,12 @@ class SingleFileReturnMixin:
         legacy_source = self._record_legacy_return_source(node)
         self._record_call_graph_return_value(node, legacy_source)
         self.generic_visit(node)
+        if self._inheritance_bodies and node.value is not None:
+            origins = self._result_origins(node.value)
+            if origins:
+                self._inheritance_bodies[-1].returns.update(origins)
+                key = node.lineno, node.col_offset, self._func_stack[-1] + ".return"
+                self._result_aliases[key] = tuple(v.position for v in origins)
 
     ## Record iterable element alternatives for one return statement.
     ## 记录一条返回语句的可迭代元素来源候选。

@@ -12,7 +12,10 @@ import ast
 from pcresolve.ownership.builtin_ownership import _BUILTIN_CONTAINER_METHODS
 from pcresolve.ownership.ownership_contracts import (
     _is_verified_result_owner, _match_result_owner,
-    _match_result_python_shape,
+    _match_result_python_shape, _result_tuple_fields,
+)
+from pcresolve.ownership.collect.local_class_facts import (
+    ImportedBase, _may_be_patched,
 )
 from pcresolve.ownership.collect.single_file_assignment import _builtin_value_source
 from pcresolve.ownership.collect.single_file_builtins import _is_unshadowed_builtin_call
@@ -409,9 +412,43 @@ class SingleFileSourceResolutionMixin:
         if isinstance(call_key, str) and '.' not in display:
             display = ""
         result_source = self._regular_call_result_source(node, call_key)
+        fields = None
+        if result_source in (None, "python") and isinstance(node.func, (ast.Name, ast.Attribute)):
+            origins = self._inheritance_values(node.func)
+            if len(origins) == 1 and isinstance(origins[0], ImportedBase):
+                fields = self._imported_tuple_fields(node, origins[0])
+                if fields:
+                    result_source = "python"
         return CallResult(
             call_key, display_name=display, call_lineno=node.lineno,
-            call_col_offset=node.col_offset, result_source=result_source)
+            source_module=(self.module_name or "") if fields else "",
+            call_col_offset=node.col_offset, result_source=result_source, tuple_fields=fields)
+
+    ## Retain the imported producer and guard calls evaluated in a deferred body.
+    ## 保留元组生产者的完整导入路径，并记录延迟执行时需验证的导入绑定。
+    #
+    #  @param node Call with a proven import identity.
+    #  @param origin Imported callable in the current lexical environment.
+    #  @return Positional sources, or None without a usable contract.
+    def _imported_tuple_fields(self, node, origin):
+        fields = _result_tuple_fields(origin.path, not node.args and not node.keywords,
+                                      self._tuple_layouts)
+        if not fields or _may_be_patched(
+                origin.path, "__call__", self._inheritance_import_patches()):
+            return None
+        self._guard_result_import(node, origin)
+        return fields
+
+    ## Recheck a deferred result contract against the import at invocation.
+    ## 在调用时根据实际导入重新检查延迟求值的返回值契约。
+    #
+    #  @param node Call producing the result.
+    #  @param origin Callable identity at definition time.
+    #  @return None.
+    def _guard_result_import(self, node, origin):
+        if self._inheritance_bodies:
+            writes = tuple(body.saved_writes for body in self._inheritance_bodies)
+            self._result_call_guards[node.lineno, node.col_offset] = origin, writes
 
     ## Determine the result-object source for an ordinary resolved call.
     ## 确定普通已解析调用的结果对象来源。
@@ -446,10 +483,11 @@ class SingleFileSourceResolutionMixin:
                                 else "builtins")
                     if qualified == expected:
                         return UnknownSource("getattr")
-        mapped_owner = _match_result_owner(func_top, func_name)
+        path = self._result_import_path(node)
+        mapped_owner = _match_result_owner(func_top, func_name, path)
         if mapped_owner is not None:
             result_source = (
-                _match_result_python_shape(func_top, func_name)
+                _match_result_python_shape(func_top, func_name, path)
                 or mapped_owner)
         else:
             preserved = self._receiver_preserving_result_owner(
@@ -490,6 +528,11 @@ class SingleFileSourceResolutionMixin:
                 return item_owner
         container_name = self.trace_source(node.value)
         key_index = self._get_slice(node.slice)
+        if isinstance(container_name, CallResult) and container_name.tuple_fields:
+            fields = container_name.tuple_fields.items
+            if isinstance(key_index, int) and -len(fields) <= key_index < len(fields):
+                return ContainerItem(container_name, key_index % len(fields))
+            return UnknownSource("unresolved tuple index")
         if container_name is not None and key_index is not None:
             lookup_name = (node.value.id if isinstance(node.value, ast.Name)
                            else container_name)

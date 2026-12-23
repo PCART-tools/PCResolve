@@ -28,6 +28,7 @@ from pcresolve.ownership.resolve.project_result_binding import ProjectResultBind
 from pcresolve.ownership.resolve.project_source_tracing import ProjectSourceTracingMixin
 from pcresolve.ownership.diagnostics import Diagnostic, FILE_READ_ERROR, SYNTAX_ERROR, ENCODING_ERROR
 from pcresolve.ownership.ir import SymbolProvenance
+from pcresolve.ownership.fact_versions import WeakCallback
 from pcresolve.ownership.collect.single_file import SingleFileAnalyzer
 from pcresolve.ownership.sources import (
     CallResult, ParameterSource, SourceSet, normalize_source, source_display,
@@ -35,6 +36,9 @@ from pcresolve.ownership.sources import (
 from pcresolve.frontend.source_snapshot import SourceStore, OWNERSHIP_SOURCE
 from pcresolve.ownership.ownership_model import OwnershipProofBudget, OwnershipRun, ProjectSnapshot
 from pcresolve.ownership.classification import ClassificationPipeline
+from pcresolve.ownership.ownership_contracts import (
+    _FUNCTION_PATHS, current_member_lookups, current_tuple_layouts,
+)
 from pcresolve.ownership.decorator_provenance import build_decorator_index, lookup_decorated_by
 from pcresolve.ownership.library_usage import build_library_usage
 from pcresolve.ownership.source_resolution import SourceSetResolver
@@ -120,7 +124,7 @@ def _is_import_origin(tracer, symbol):
 #  @param deco_by Decorator evidence index.
 #  @return ApiCall object.
 def _make_api_call(c, deco_by):
-    return ApiCall(
+    call = ApiCall(
         expression=c['api'],
         top_library=c['top'],
         base_symbol=source_display(c.get('base', '')),
@@ -142,6 +146,9 @@ def _make_api_call(c, deco_by):
             c.get('func_name', ''),
             c.get('scope_name', ''), deco_by),
     )
+    if "constructor_base" in c:
+        call.constructor_base = c["constructor_base"]
+    return call
 
 
 ## Cross-file project analyzer that traces all API calls to their origins.
@@ -169,8 +176,11 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
     #  @param reuse_source_facts Opt-in pristine per-file visitor fact cache.
     #  @return None; project state and the cross-file resolution pipeline are initialized.
     def __init__(self, project_root, analysis_limits=None, reuse_source_facts=False):
+        self._member_lookups = current_member_lookups()
+        self._tuple_layouts = current_tuple_layouts()
         self.reuse_source_facts = reuse_source_facts
         self._source_fact_cache = {}
+        self._shadowed_functions = frozenset()
         self.analysis_limits = analysis_limits
         self.module_mapper = ModuleMapper(project_root)
         self.project_root = (self.module_mapper.project_root
@@ -187,15 +197,15 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
         self._ownership_proof_budget = OwnershipProofBudget()
         self._initial_constructor_only_fields = None
         self._source_resolver = SourceSetResolver(
-            top_source_cb=self._top_source,
-            cg_return_cb=self._lookup_cg_return_source,
-            known_local_cb=self._is_known_local_symbol,
-            resolve_structured_cb=self._resolve_structured_source,
+            top_source_cb=WeakCallback(self._top_source),
+            cg_return_cb=WeakCallback(self._lookup_cg_return_source),
+            known_local_cb=WeakCallback(self._is_known_local_symbol),
+            resolve_structured_cb=WeakCallback(self._resolve_structured_source),
             dedupe_cb=self._dedupe_list,
             is_import_origin_cb=_is_import_origin)
         self._pipeline = ClassificationPipeline(
-            origin_candidates_cb=self._origin_candidates,
-            is_direct_import_cb=self._is_direct_import_base,
+            origin_candidates_cb=WeakCallback(self._origin_candidates),
+            is_direct_import_cb=WeakCallback(self._is_direct_import_base),
             dedupe_cb=self._dedupe_list)
 
     ## Return constructor-only field names for the active run.
@@ -474,6 +484,9 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
         diagnostics = run.diagnostics
 
         next_source_facts = {}
+        shadowed = frozenset(path for path in _FUNCTION_PATHS
+                             if self._local_import_path(path, "", ""))
+        changed = self._shadowed_functions ^ shadowed
         for module in all_modules:
             if budget is not None:
                 budget.checkpoint(force=True)
@@ -520,13 +533,16 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
             cached = (find_source_fact_entry(self._source_fact_cache, file_path,
                                              document, module, package)
                       if self.reuse_source_facts else None)
-            if cached is not None:
+            if cached is not None and changed.isdisjoint(cached.facts.visitor.result_imports):
                 tracer = clone_source_facts(cached.facts, document, budget)
                 run.source_facts_reused += 1
                 next_source_facts[file_path] = cached
             else:
                 tracer = SingleFileAnalyzer(module_name=module, is_package=package,
                     file_path=file_path, analysis_budget=budget)
+                tracer._member_lookups = self._member_lookups
+                tracer._tuple_layouts = self._tuple_layouts
+                tracer._shadowed_functions = shadowed
                 tracer.visit(document.tree)
                 if self.reuse_source_facts:
                     pristine = capture_source_facts(tracer, document, budget)
@@ -578,6 +594,7 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
         # Publish only after the full analysis succeeds.  A failed run keeps
         # the previous pristine cache, which is still guarded by source identity.
         self._source_fact_cache = next_source_facts
+        self._shadowed_functions = shadowed
         return result
 
     # ── provenance helpers ───────────────────────────────────────────────
@@ -657,26 +674,58 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
             for ref in tracer.symbol_refs:
                 if self._analysis_budget is not None:
                     self._analysis_budget.checkpoint()
-                direct_source = ref.source
+                position = (ref.lineno, ref.col_offset, ref.symbol)
+                paths = tracer.invoked_aliases.get(position)
+                if not paths and (tracer.invoked_imports or tracer.invalid_result_calls):
+                    paths = self._invoked_result_paths(ref.source, tracer)
+                if paths:
+                    observed = self._classify_invoked_paths(paths, module, tracer, module_tracers)
+                    top = observed.library
+                    known = len(paths) == 1 and top != "unknown"
+                    evidence = [paths[0]] if known else observed.alternatives
+                    chain = _dedup_consecutive([ref.symbol, *evidence, top])
+                    result.append(SymbolProvenance(
+                        symbol=ref.symbol, kind=ref.kind, top_libraries=[top], top_library=top,
+                        chain=chain, scope_name=ref.scope_name,
+                        file_path=file_path or "", lineno=ref.lineno, col_offset=ref.col_offset,
+                        reason=observed.reason, confidence=observed.confidence,
+                        alternatives=observed.alternatives))
+                    continue
+                member = tracer.member_results.get(position)
+                source = ref.source
+                candidate = False
+                if member:
+                    path, candidate, selectors = member
+                    parts = path.split(".")
+                    if any(self._local_import_path(p, module, file_path or "")
+                           for p in (path, *selectors)):
+                        member = None
+                        candidate = False
+                    else:
+                        source = CallResult(path, result_source=parts[0])
+                direct_source = source
                 if ref.kind == "parameter" and ref.scope_name:
                     direct_source = ParameterSource(
                         ref.scope_name, ref.symbol)
-                try:
-                    chain = self.trace_symbol(module, ref.symbol, module_tracers,
-                                               set(),
-                                               _direct_source=direct_source)
-                except RecursionError:
-                    # Preserve the direct source when recursive provenance exceeds Python's stack.
-                    # 递归来源追踪耗尽 Python 调用栈时，保留直接来源作为保守结果。
-                    chain = [source_display(ref.source)]
-                chain = _dedup_consecutive(chain)
-                top = self.extract_final_source(chain) if chain else ""
+                if member:
+                    # The declaration was evaluated before any later import rebinding.
+                    # 声明已在导入名被后续重绑之前完成求值。
+                    top = "unknown" if candidate else parts[0]
+                    chain = _dedup_consecutive([ref.symbol, source_display(source), top])
+                else:
+                    try:
+                        chain = self.trace_symbol(module, ref.symbol, module_tracers, set(),
+                                                  _direct_source=direct_source)
+                    except RecursionError:
+                        chain = [source_display(source)]
+                    chain = _dedup_consecutive(chain)
+                    top = self.extract_final_source(chain) if chain else ""
                 if top and top not in ("local", "python", "unknown", ""):
                     if '.' not in top and not self._is_prov_import_backed(top, module_tracers):
                         ## 1.0.5 P2: explicit result_source confirms library
                         #  identity even without import statement evidence.
-                        rs = getattr(ref.source, 'result_source', None)
-                        if (isinstance(ref.source, CallResult)
+                        rs = getattr(source, 'result_source', None)
+                        if (isinstance(source, CallResult)
                                 and isinstance(rs, str)
                                 and rs not in ("local", "python", "unknown", "")
                                 and rs.split(".")[0] == top):
@@ -685,8 +734,8 @@ class ProjectAnalyzer(CallResultResolutionMixin, InstanceMethodResolutionMixin,
                             top = "local"
                 tops = [top] if top else []
                 cr = self.classify_source(
-                    ref.source, top, module, tracer, module_tracers,
-                    expand_origins=False, symbol=ref.symbol, kind=ref.kind)
+                    source, top, module, tracer, module_tracers,
+                    expand_origins=candidate, symbol=ref.symbol, kind=ref.kind)
                 prov = SymbolProvenance(
                     symbol=ref.symbol,
                     kind=ref.kind,

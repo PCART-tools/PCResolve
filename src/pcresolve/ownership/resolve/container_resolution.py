@@ -620,6 +620,16 @@ class ContainerResolutionMixin:
     #  @param _seen Structured-source recursion guard.
     #  @return Resolved display, module, and owner tuple.
     def _resolve_container_item_source(self, module, a, b, tracers, _seen):
+        if isinstance(a, CallResult) and a.tuple_fields:
+            path = _tuple_source_item(a.tuple_fields, b)
+            owner = "unknown"
+            tracer = tracers.get(a.source_module or module)
+            if (tracer is not None and isinstance(path, str)
+                    and (a.call_lineno, a.call_col_offset) not in tracer.invalid_result_calls):
+                parts = path.split(".")
+                if not any(self.is_local(".".join(parts[:i])) for i in range(1, len(parts) + 1)):
+                    owner = parts[0]
+            return (f"{source_display(a)}[{b}]", module, owner)
         if isinstance(a, TupleSource):
             selected = _tuple_source_item(a, b)
             if selected is not None:

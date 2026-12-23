@@ -150,13 +150,15 @@ class OwnershipDefinitionIndex:
     #  @param generation Structural generation of that call graph.
     #  @param definitions Definition records indexed for the graph.
     #  @param target_names Definition ordinals grouped by target name.
+    #  @param methods Exact method ordinals by class name, method name and module.
     #  @return None
-    def __init__(self, graph, generation, definitions, target_names):
+    def __init__(self, graph, generation, definitions, target_names, methods):
         # Candidate names and definition records share one graph generation.
         self.graph = graph
         self.generation = generation
         self.definitions = definitions
         self.target_names = target_names
+        self.methods = methods
 
 
 ## Build definition records and target-name buckets for one call graph.
@@ -181,17 +183,20 @@ def build_ownership_definition_index(
                            for qualname, summary in summaries.items())
     definitions = DefinitionIndex(tuple(records))
     target_names = {}
+    methods = {}
     for ordinal, record in enumerate(definitions.records):
         if record.kind != 'function':
             continue
         target = metadata(record.module, record.qualname)
         if target is None:
             raise ValueError('definition module is missing from its call graph')
-        _, class_name, name, constructor, _ = target
+        _, class_name, name, constructor, is_method = target
+        if is_method and record.qualname == class_name + "." + name:
+            methods.setdefault((class_name, name), {})[record.module] = ordinal
         target_names.setdefault(class_name if constructor else name, []).append(ordinal)
     if graph.version != generation:
         raise RuntimeError('call graph changed during definition indexing')
-    return OwnershipDefinitionIndex(graph, generation, definitions, target_names)
+    return OwnershipDefinitionIndex(graph, generation, definitions, target_names, methods)
 
 
 ## Edge records and lookup buckets for one call graph generation.

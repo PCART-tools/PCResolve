@@ -15,12 +15,13 @@ from pcresolve.ownership.ownership_contracts import (
 from pcresolve.ownership.sources import PythonShape
 
 
-def test_result_contract_requires_matching_import_backed_prefix():
-    assert _match_result_owner("json", "dumps") == "python"
-    assert _match_result_owner("json.encoder", "dumps") == "python"
+def test_result_contract_requires_exact_import_or_receiver_evidence():
+    assert _match_result_owner("json", "dumps", "json.dumps") == "python"
+    assert _match_result_owner("json.encoder", "dumps", "json.encoder.dumps") is None
     assert _match_result_owner("myjson", "dumps") is None
     assert _match_result_owner(None, "dumps") is None
-    assert _has_result_owner_contract("dumps")
+    assert not _has_result_owner_contract("dumps")
+    assert _has_result_owner_contract("split")
     assert not _has_result_owner_contract("not_a_contract")
     assert _is_verified_result_owner("numpy")
     assert not _is_verified_result_owner("unknown")
@@ -39,5 +40,5 @@ def test_iterator_owner_is_not_aggregate_or_item_owner():
     assert _match_iterator_element_shape("glob", "glob") == PythonShape("str")
     assert _match_iterator_element_owner("re", "finditer") == "re"
     assert _match_iterator_element_shape("re", "finditer") is None
-    assert _match_result_item_owner("scipy", "svd") == "numpy"
-    assert _match_result_owner("scipy", "svd") == "python"
+    assert _match_result_item_owner("scipy", "svd", "scipy.linalg.svd") == "numpy"
+    assert _match_result_owner("scipy", "svd", "scipy.linalg.svd") == "python"

@@ -12,13 +12,15 @@
 #  timing, target positions, and container invalidation remain unchanged.
 
 import ast
+from dataclasses import replace
 
+from pcresolve.ownership.builtin_ownership import _is_builtin
 from pcresolve.ownership.ownership_contracts import (
-    _has_result_owner_contract, _match_result_item_owner,
+    _has_result_owner_contract, _match_result_item_owner, _match_result_owner,
 )
-from pcresolve.ownership.scope import SCOPE_MODULE
+from pcresolve.ownership.scope import SCOPE_CLASS, SCOPE_MODULE
 from pcresolve.ownership.sources import (
-    CallResult, ContainerItem, DerivedResult, InstanceMethod, UnknownSource,
+    CallResult, ContainerItem, DerivedResult, InstanceMethod, TupleSource, UnknownSource,
     make_source_set, normalize_source,
 )
 
@@ -50,11 +52,13 @@ class SingleFileAssignmentMixin:
     #  @param node The Assign or AnnAssign AST node.
     #  @param target_names Flat list of target name strings.
     #  @param field_target_names Instance-field targets used for bounded
-    #  @return The traced RHS source (right-hand value).
+    #  @return Traced RHS source and inheritance identity before target writes.
     def _visit_assignment(self, node, target_names,
                           field_target_names=None):
         # Capture imported-call identity before visiting can mutate bindings.
         imported_call = self._imported_call_result_source(node.value)
+        declaration = (self._declared_member(node)
+                       if self.current_scope().kind == SCOPE_CLASS else None)
         pending_targets = list(target_names)
         pending_targets.extend(field_target_names or [])
 
@@ -63,18 +67,48 @@ class SingleFileAssignmentMixin:
             self._pending_call_targets_by_node[
                 id(node.value)] = pending_targets
 
-        # Refine the RHS in layers; each step only applies when its evidence is exact.
-        right = self._assignment_right_source(node.value)
-        right = self._method_result_assignment_source(node.value, right)
-        right = self._conversion_assignment_source(node.value, right)
-        right = self._operator_assignment_source(node.value, right)
-        right = self._local_method_assignment_source(node.value, right)
-
-        # Visit after tracing the pre-assignment state, then publish the new bindings.
-        self.generic_visit(node)
+        call_start = len(self.api_calls)
+        ref_start = len(self.symbol_refs)
+        if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], (ast.Tuple, ast.List))
+                and isinstance(node.value, (ast.Tuple, ast.List))
+                and not any(isinstance(e, ast.Starred) for e in node.value.elts)):
+            # Later items may rebind names used by earlier ones.
+            # 后面的元素可能重新绑定先前元素使用的名称。
+            fields = []
+            self._visit_inheritance_literal(node.value, fields)
+            right = self._unpacked_literal_source(node.targets[0], node.value, fields)
+        else:
+            right = self._assignment_right_source(node.value)
+            right = self._method_result_assignment_source(node.value, right)
+            right = self._conversion_assignment_source(node.value, right)
+            right = self._operator_assignment_source(node.value, right)
+            right = self._local_method_assignment_source(node.value, right)
+            self.visit(node.value)
+        call_split = len(self.api_calls)
+        ref_split = len(self.symbol_refs)
+        inheritance_value = self._inheritance_assignment_value(node.value)
+        if declaration is not None:
+            inheritance_value = (declaration,), ()
+        for target in node.targets if isinstance(node, ast.Assign) else (node.target,):
+            self._visit_inheritance_target(target, node.value)
+        if isinstance(node, ast.AnnAssign):
+            if declaration is None and inheritance_value[0] and isinstance(
+                    node.annotation, (ast.Name, ast.Attribute)):
+                annotation = self._inheritance_values(node.annotation)
+                values, elements = inheritance_value
+                inheritance_value = self._annotated_members(values, annotation), elements
+            self.visit(node.annotation)
+        # Preserve the public target / annotation / value order after evaluating the RHS first.
+        # 先求右值，再恢复公开记录中目标、注解、右值的顺序。
+        if call_start < call_split < len(self.api_calls):
+            self._restore_call_order(call_start, call_split, call_split, call_split)
+        if ref_start < ref_split < len(self.symbol_refs):
+            refs = self.symbol_refs
+            refs[ref_start:] = refs[ref_split:] + refs[ref_start:ref_split]
         self._update_assigned_call_sources(target_names, imported_call)
         self._update_call_assignment_funcs(node.value, target_names)
-        return right
+        return right, inheritance_value
 
     ## Trace the right-hand source, including positional result contracts.
     ## 追踪赋值右值，并优先应用参数依赖和位置返回契约。
@@ -128,13 +162,7 @@ class SingleFileAssignmentMixin:
             return right
         normalized = normalize_source(right)
         if isinstance(normalized, CallResult):
-            return CallResult(
-                normalized.callee,
-                display_name=normalized.display_name,
-                call_lineno=normalized.call_lineno,
-                call_col_offset=normalized.call_col_offset,
-                result_source=conversion,
-            )
+            return replace(normalized, result_source=conversion)
         return conversion
 
     ## Preserve converged same-scope operator ownership evidence.
@@ -250,7 +278,7 @@ class SingleFileAssignmentMixin:
         self._sync_assignment_container_kinds(
             node, container_kind, item_kind)
         targets, field_targets = self._assign_statement_target_names(node)
-        right = self._visit_assignment(node, targets, field_targets)
+        right, inheritance_value = self._visit_assignment(node, targets, field_targets)
         for target in node.targets:
             if isinstance(target, ast.Attribute):
                 self._invalidate_attribute_tuple_item_sources(target)
@@ -275,6 +303,7 @@ class SingleFileAssignmentMixin:
             self._record_subscript_item_kind(
                 target, subscript_value_kind)
             self._bind_mapping_value(target, mapping_value)
+            self._inheritance_assignment(target, inheritance_value, node.value)
         self._record_iterable_binding_source(node)
         self._collect_argparse_assignment(node)
 
@@ -374,8 +403,14 @@ class SingleFileAssignmentMixin:
             self.container_kinds[container_name] = (
                 "list" if isinstance(node.value, ast.List) else "tuple")
             for index, element in enumerate(node.value.elts):
-                value_source = _builtin_value_source(
-                    element, self.get_base)
+                value_source = None
+                if isinstance(element, ast.Call):
+                    path = self._result_import_path(element)
+                    if path:
+                        value_source = _match_result_owner(None, None, path)
+                elif isinstance(element, ast.Subscript) and isinstance(element.value, ast.Call):
+                    value_source = self._resolve_call_result_item_owner(element.value)
+                value_source = value_source or _builtin_value_source(element, self.get_base)
                 if value_source:
                     self.container_items[
                         (container_name, index)] = value_source
@@ -616,6 +651,57 @@ class SingleFileAssignmentMixin:
             container_item_kind=item_kind or "",
             container_item_fields=item_fields)
 
+    ## Keep the established shared source when no position adds distinct ownership evidence.
+    ## 各位置没有独立归属证据时，保留原有的共同来源表示。
+    #
+    #  @param target Unpacking pattern.
+    #  @param value Literal tuple or list.
+    #  @param fields Sources captured in evaluation order.
+    #  @return Shared name, local fallback, or positional sources.
+    def _unpacked_literal_source(self, target, value, fields):
+        if (len(target.elts) == len(fields)
+                and all(isinstance(t, ast.Name) for t in target.elts)):
+            literals = (ast.Constant, ast.JoinedStr, ast.List, ast.Tuple, ast.Set, ast.Dict)
+            if all(isinstance(item, literals) for item in value.elts):
+                return None
+            # An attribute or index can carry its receiver's earlier call result.
+            # 属性或下标可能继承接收者先前的调用结果，不能将其折叠为被调名称。
+            if (fields and isinstance(fields[0], CallResult)
+                    and all(isinstance(item, ast.Call) for item in value.elts)):
+                callee = fields[0].callee
+                if isinstance(callee, str) and all(
+                        isinstance(item, CallResult) and item.callee == callee
+                        and item.tuple_fields is None
+                        and (item.result_source is None
+                             or (item.result_source == "python" and _is_builtin(callee)))
+                        for item in fields):
+                    return callee
+        return TupleSource(tuple(fields))
+
+    ## Assign known fields in order without giving the aggregate owner to its elements.
+    ## 按位置绑定已知字段，避免将整体归属传播给各元素。
+    #
+    #  @param target Tuple or list assignment target.
+    #  @param fields Ordered sources captured before updating target bindings.
+    #  @return None.
+    def _bind_ordered_items(self, target, fields):
+        star = next((i for i, t in enumerate(target.elts) if isinstance(t, ast.Starred)), None)
+        delta = len(fields) - len(target.elts)
+        aligned = delta == 0 if star is None else delta >= -1
+        for index, element in enumerate(target.elts):
+            if isinstance(element, ast.Starred):
+                if isinstance(element.value, ast.Name):
+                    self._bind_target_name(
+                        element.value.id, "python", element.value, container_kind="list")
+                continue
+            if not isinstance(element, ast.Name):
+                continue
+            offset = index + delta if star is not None and index > star else index
+            source = fields[offset] if aligned else UnknownSource("tuple arity mismatch")
+            source = source or UnknownSource("unresolved tuple element")
+            self._bind_target_name(element.id, source, element)
+            self._update_assigned_call_sources([element.id], source)
+
     ## Bind positional elements of one tuple/list assignment target.
     ## 将序列元素来源按位置绑定到解包目标。
     #
@@ -626,10 +712,19 @@ class SingleFileAssignmentMixin:
     #  @return Resolved analysis fact, source value, or None when evidence is insufficient.
     def _bind_unpacked_assignment_target(
             self, node, target, right, normalized):
+        if isinstance(normalized, TupleSource):
+            self._bind_ordered_items(target, normalized.items)
+            return
         unpacked_owner = None
         if isinstance(node.value, ast.Call):
             func_top, func_name = self._resolve_func_top(node.value.func)
-            unpacked_owner = _match_result_item_owner(func_top, func_name)
+            unpacked_owner = _match_result_item_owner(
+                func_top, func_name, self._result_import_path(node.value))
+        items = normalized.tuple_fields if isinstance(normalized, CallResult) else None
+        if items:
+            fields = tuple(ContainerItem(normalized, i) for i in range(len(items.items)))
+            self._bind_ordered_items(target, fields)
+            return
         for index, element in enumerate(target.elts):
             if not isinstance(element, ast.Name):
                 continue
@@ -725,7 +820,7 @@ class SingleFileAssignmentMixin:
         targets = self._annotated_assignment_target_names(node.target)
         field_targets = [
             name for name in targets if name.startswith("self.")]
-        right = self._visit_assignment(node, targets, field_targets)
+        right, inheritance_value = self._visit_assignment(node, targets, field_targets)
         if isinstance(node.target, ast.Attribute):
             self._invalidate_attribute_tuple_item_sources(node.target)
         self._record_local_constructor_fields(node, targets)
@@ -735,6 +830,7 @@ class SingleFileAssignmentMixin:
             node.target, right, callable_keys,
             container_kind, item_kind, item_fields)
         self._bind_mapping_value(node.target, mapping_value)
+        self._inheritance_assignment(node.target, inheritance_value, node.value)
 
     ## Collect names bound by one annotated assignment target.
     ## 收集带注解赋值目标绑定的名称。
@@ -843,6 +939,7 @@ class SingleFileAssignmentMixin:
         self._mapping_facts.escape(node.value)
         self.generic_visit(node)
         self._bind_mapping_value(node.target, None)
+        self._invalidate_inheritance_target(node.target)
 
     ## Invalidate mapping aliases when a binding or item is deleted.
     ## 删除名称或元素时使映射别名失效。
@@ -854,6 +951,8 @@ class SingleFileAssignmentMixin:
             self._mapping_facts.escape(target)
             self._bind_mapping_value(target, None)
         self.generic_visit(node)
+        for target in node.targets:
+            self._invalidate_inheritance_target(target)
 
     ## Do not reuse mapping identities across an unsupported walrus rebind.
     ## 海象运算符重新绑定后不复用映射身份。
@@ -861,5 +960,7 @@ class SingleFileAssignmentMixin:
     #  @param node NamedExpr AST node.
     #  @return Resolved analysis fact, source value, or None when evidence is insufficient.
     def visit_NamedExpr(self, node):
-        self.generic_visit(node)
+        source = self._value_source(node.value)
+        self.visit(node.value)
         self._bind_mapping_value(node.target, None)
+        self._bind_named_expression(node, source)

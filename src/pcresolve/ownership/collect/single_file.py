@@ -12,6 +12,7 @@
 
 
 import ast
+from weakref import proxy
 from pcresolve.ownership.collect.single_file_method_resolution import SingleFileMethodResolutionMixin
 from pcresolve.ownership.collect.single_file_binding_resolution import (
     SingleFileBindingResolutionMixin,
@@ -27,6 +28,10 @@ from pcresolve.ownership.collect.single_file_returns import SingleFileReturnMixi
 from pcresolve.ownership.collect.single_file_call_collection import SingleFileCallCollectionMixin
 from pcresolve.ownership.collect.single_file_assignment import SingleFileAssignmentMixin
 from pcresolve.ownership.collect.single_file_source_resolution import SingleFileSourceResolutionMixin
+from pcresolve.ownership.collect.local_class_facts import LocalInheritanceMixin
+from pcresolve.ownership.collect.deferred_imports import DeferredImportMixin
+from pcresolve.ownership.collect.local_class_flow import LocalClassFlowMixin
+from pcresolve.ownership.collect.declared_members import DeclaredMemberMixin
 from pcresolve.ownership.collect.single_file_control_flow import SingleFileControlFlowMixin
 from pcresolve.ownership.collect.single_file_definitions import SingleFileDefinitionMixin
 from pcresolve.ownership.collect.single_file_container_shapes import (
@@ -38,7 +43,7 @@ from pcresolve.facts.import_facts import import_facts, resolve_relative_module
 from pcresolve.ownership.scope import Scope, SCOPE_MODULE, SCOPE_CLASS
 from pcresolve.ownership.sources import source_display
 from pcresolve.ownership.call_graph import FunctionId, ModuleCallGraph
-from pcresolve.ownership.fact_versions import FactStructure, VersionedList
+from pcresolve.ownership.fact_versions import FactStructure, VersionedList, WeakCallback
 
 from pcresolve.ownership.types import FileAnalysis, ApiCall
 
@@ -63,7 +68,9 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
                          SingleFileAssignmentMixin,
                          SingleFileControlFlowMixin,
                          SingleFileDefinitionMixin,
-                         SingleFileContainerShapeMixin, ast.NodeVisitor):
+                         SingleFileContainerShapeMixin, LocalInheritanceMixin,
+                         LocalClassFlowMixin, DeclaredMemberMixin, DeferredImportMixin,
+                         ast.NodeVisitor):
     _versioned_fields = {'symbol_refs': VersionedList}
     ## Initialize the analyzer with empty state.
     ## 使用空状态初始化分析器。
@@ -75,6 +82,8 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
     #  @return None; per-file facts, lexical scopes, and caches are initialized.
     def __init__(self, module_name=None, is_package=False, file_path="", analysis_budget=None):
         self._analysis_budget = analysis_budget
+        self._member_lookups = {}
+        self._tuple_layouts = {}
         self.module_name = module_name
         self.is_package = is_package
         self._file_path = file_path
@@ -156,19 +165,32 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         self._attribute_append_tuple_conflicts = set()
         self._subscripted_import_attribute_receivers = set()
         self.external_method_overrides = {}
+        visitor = proxy(self)
         self._mapping_facts = MappingFacts(
-            self._mapping_binding,
+            WeakCallback(self._mapping_binding),
             lambda node: FunctionId(
-                self.module_name or "", self._local_lambda_key(node)),
-            lambda name: self.current_scope().lookup(
+                visitor.module_name or "", visitor._local_lambda_key(node)),
+            lambda name: visitor.current_scope().lookup(
                 name, skip_parent_classes=True),
-            self._expression_python_shape)
+            WeakCallback(self._expression_python_shape))
         self._mapping_edges = []
         self._mapping_local_names = {}
         self._mapping_blocked_names = set()
         self._finite_name_guards = []
         self._finite_namespace_stability = {}
         self._module_tree = None
+        self._import_calls = {}
+        self._import_alias_reads = {}
+        self.invoked_imports = {}
+        self.invoked_aliases = {}
+        self._result_call_guards = {}
+        self._result_aliases = {}
+        self._result_consumers = []
+        self._result_links = {}
+        self.result_imports = set()
+        self._shadowed_functions = frozenset()
+        self.invalid_result_calls = frozenset()
+        self._init_local_inheritance()
 
     ## Visit with mapping joins disabled for loop/exception-assigned names.
     ## 访问循环或异常处理中赋值的名称时，禁用映射事实合并。
@@ -181,7 +203,11 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         if self._analysis_budget is not None:
             self._analysis_budget.checkpoint()
         if not isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.Try)):
-            return super().visit(node)
+            result = super().visit(node)
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(
+                    node.ctx, (ast.Store, ast.Del)):
+                self._inheritance_store(node)
+            return result
         names = mapping_bound_names([node])
         scope = self.current_scope()
         previous = self._mapping_blocked_names
@@ -207,6 +233,8 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
     def visit_Module(self, node):
         self._module_tree = node
         self.generic_visit(node)
+        self._finish_import_reads()
+        self._finish_inheritance()
         for edge, value in self._mapping_edges:
             edge.mapping_targets, edge.mapping_targets_complete = value.targets()
 
@@ -321,6 +349,8 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
             old = self.current_scope().lookup(name, skip_parent_classes=True)
             self._mapping_facts.invalidate(
                 getattr(old, "mapping_value", None), rebind=True)
+        self._note_inheritance_binding(self.current_scope(), name, rebind=True)
+        self._record_inheritance_rebind(name)
         self._assignment_counter += 1
         lineno = getattr(node, "lineno", 0) if node is not None else 0
         col = getattr(node, "col_offset", 0) if node is not None else 0
@@ -482,6 +512,7 @@ class SingleFileAnalyzer(FactStructure, SingleFileSourceResolutionMixin,
         for fact in import_facts(node):
             symbol = fact.python_binding
             if fact.wildcard:
+                self._inheritance_module_wildcard = True
                 if fact.module:
                     if fact.level > 0 and self.module_name:
                         resolved = resolve_relative_module(

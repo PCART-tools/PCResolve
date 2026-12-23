@@ -5,6 +5,7 @@ from pathlib import Path
 import ast
 import gc
 import os
+import sys
 import weakref
 from functools import partial
 
@@ -44,6 +45,53 @@ def test_reused_visitor_facts_equal_fresh_analysis(fixture):
     after = build_full_view(analyzer.analyze())
     assert before == after == build_full_view(ProjectAnalyzer(str(root)).analyze())
     assert analyzer._ownership_run.source_facts_reused > 0
+
+
+@pytest.mark.skipif(sys.implementation.name != "cpython", reason="Requires reference counting")
+@pytest.mark.parametrize("reuse", [False, True])
+def test_finished_runs_release_collectors_without_cyclic_gc(tmp_path, reuse):
+    (tmp_path / "main.py").write_text(
+        "import json\n"
+        "class Parser:\n"
+        "    def parse(self, data): return json.loads(data)\n"
+        "value = Parser()\n", encoding="utf-8")
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        analyzer = ProjectAnalyzer(str(tmp_path), reuse_source_facts=reuse)
+        first = analyzer.analyze()
+        old = weakref.ref(analyzer._ownership_run.program.module_tracers["main"])
+        second = analyzer.analyze()
+        assert old() is None
+        current = weakref.ref(analyzer._ownership_run.program.module_tracers["main"])
+        project = weakref.ref(analyzer)
+        del analyzer
+        assert project() is None and current() is None
+        assert build_full_view(first) == build_full_view(second)
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_deferred_reads_do_not_survive_in_module_bindings_or_cached_facts():
+    tree = ast.parse(
+        "import alpha as api\n"
+        "import beta\n"
+        "def run(): api.open()\n"
+        "alias = run\n"
+        "def unused(): api.close()\n"
+        "api = beta\n"
+        "alias()\n"
+    )
+    document = SourceDocument("main.py", tree=tree)
+    collector = SingleFileAnalyzer(module_name="main", file_path="main.py")
+    collector.visit(tree)
+    facts = capture_source_facts(collector, document)
+    clone = clone_source_facts(facts, document)
+    for state in (collector, facts.visitor, clone):
+        assert list(state.invoked_imports.values()) == [("beta.open",)]
+        for name in ("run", "alias", "unused"):
+            assert state.module_scope.bindings[name].inheritance_values is None
 
 
 def test_cached_facts_detach_collector_closures_and_isolate_clone_notifications():

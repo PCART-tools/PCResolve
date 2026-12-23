@@ -379,6 +379,22 @@ class ProjectLocalClassesMixin:
                 return True
         return False
 
+    ## Check whether the local ownership marker is free of source-level shadowing.
+    ## 检查本地归属标记是否未被源码中的同名绑定遮蔽。
+    #
+    #  @param module Module containing the receiver.
+    #  @param source Receiver source to check.
+    #  @param tracers Module analyzers.
+    #  @return True when the marker cannot contribute a class identity.
+    def _unbound_local_marker(self, module, source, tracers):
+        if type(source) is not str or source != "local":
+            return False
+        tracer = tracers.get(module)
+        module_cg = self.project_cg.modules.get(module)
+        return (tracer is not None and not tracer.symbols.direct.get(source)
+                and source not in tracer.import_from_symbols and not tracer.wildcard_modules
+                and (module_cg is None or source not in module_cg.classes))
+
     ## Collect project-local runtime class candidates for a receiver source.
     #
     #  Explicit constructors and statically tracked container elements provide
@@ -396,19 +412,8 @@ class ProjectLocalClassesMixin:
     def _local_class_candidates(
             self, module, source, tracers, visited=None):
         source = normalize_source(source)
-        if type(source) is str and source == "local":
-            tracer = tracers.get(module)
-            module_cg = self.project_cg.modules.get(module)
-            if (tracer is not None
-                    and not tracer.symbols.direct.get(source)
-                    and source not in tracer.import_from_symbols
-                    and not tracer.wildcard_modules
-                    and (module_cg is None or source not in module_cg.classes)):
-                # ``local`` is the ownership sentinel used for a receiver
-                # whose concrete class is unavailable. With no binding or
-                # wildcard source that can shadow it, tracing it cannot yield
-                # a local class and only repeats the same unbound-name walk.
-                return []
+        if self._unbound_local_marker(module, source, tracers):
+            return []
         key = (module, type(source).__name__, source_display(source))
         seen = set(visited or set())
         if key in seen:

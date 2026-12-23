@@ -8,7 +8,10 @@
 
 
 import ast
+
 from dataclasses import replace
+
+from pcresolve.ownership.collect.local_class_facts import merge_values
 
 from pcresolve.ownership.call_graph import IterationBinding
 from pcresolve.ownership.ownership_contracts import (
@@ -217,6 +220,9 @@ class SingleFileControlFlowMixin:
     #  @param node The For AST node.
     #  @return None.
     def visit_For(self, node):
+        self.visit(node.iter)
+        self._start_inheritance_path(track_changes=True)
+        inheritance_items = self._inheritance_loop_items(node.iter)
         target_names = self._assignment_target_names(node.target)
         self._seed_loop_carried_python_shapes(node.body, target_names)
         yields = self._resolve_iterator_yields(node.iter, node.target)
@@ -262,7 +268,9 @@ class SingleFileControlFlowMixin:
                 container_kind=item_kind,
                 container_item_fields=item_fields)
         self._record_iteration_binding(node)
-        self.generic_visit(node)
+        if isinstance(node.target, ast.Name):
+            self._bind_inheritance_iteration(node.target, inheritance_items)
+        self._visit_loop_body(node, node.target)
 
     ## Visit a While node with bounded loop-carried Python shape evidence.
     ## 使用有界循环携带形状证据访问 While 节点。
@@ -272,8 +280,24 @@ class SingleFileControlFlowMixin:
     #
     #  @param node The While AST node.
     def visit_While(self, node):
+        self._start_inheritance_path(track_changes=True)
         self._seed_loop_carried_python_shapes(node.body)
-        self.generic_visit(node)
+        self._visit_loop_body(node, node.test)
+
+    ## Join repeated effects before visiting the loop's else suite.
+    ## 在访问循环的 else 分支前合并可能重复发生的写入。
+    #
+    #  @param node While, for or async for loop.
+    #  @param header Condition or target evaluated on each iteration.
+    #  @return None.
+    def _visit_loop_body(self, node, header):
+        first_record = len(self._inheritance_deferred)
+        self.visit(header)
+        for statement in node.body:
+            self.visit(statement)
+        self._finish_inheritance_loop(node, first_record)
+        for statement in node.orelse:
+            self.visit(statement)
 
     ## Record a generator-loop fact for bounded cross-file propagation.
     ## 记录用于有界跨文件传播的生成器循环事实。
@@ -496,11 +520,13 @@ class SingleFileControlFlowMixin:
     #
     #  @param node The AsyncFor AST node.
     def visit_AsyncFor(self, node):
+        self.visit(node.iter)
+        self._start_inheritance_path(track_changes=True)
         target_names = self._assignment_target_names(node.target)
         self._seed_loop_carried_python_shapes(node.body, target_names)
         source = self._iter_source(node.iter)
         self._target_to_source(node.target, source, "iteration")
-        self.generic_visit(node)
+        self._visit_loop_body(node, node.target)
 
     ## Record one value yielded by the current generator function.
     ## 记录当前生成器函数产出的一个值。
@@ -578,11 +604,14 @@ class SingleFileControlFlowMixin:
             self._visit_function_if(node, receiver_guard)
             return
 
+        self._start_inheritance_path()
         scope_base = self.current_scope().snapshot()
         symbols_base = self.symbols.snapshot()
 
         self._visit_guarded_nodes(node.body, receiver_guard, node.test)
         scope_left = self.current_scope().snapshot()
+        inheritance_left = self._inheritance_path()
+        self._restore_inheritance_path()
 
         self.current_scope().restore(scope_base)
         self.symbols.restore(symbols_base)
@@ -594,6 +623,7 @@ class SingleFileControlFlowMixin:
         else:
             scope_right = scope_base
 
+        inheritance_right = self._inheritance_path()
         merged = merge_snapshots(scope_base, scope_left, scope_right)
         for name, value in list(merged.items()):
             if not isinstance(value, Binding):
@@ -602,6 +632,7 @@ class SingleFileControlFlowMixin:
                     scope_kind=self.current_scope().kind,
                 )
         self.current_scope().restore(merged)
+        self._finish_inheritance_path(inheritance_left, inheritance_right)
         for name, binding in merged.items():
             if isinstance(binding, Binding):
                 self.symbols.add(name, binding.source)
@@ -620,11 +651,14 @@ class SingleFileControlFlowMixin:
     #  @param node The function-level If node.
     #  @param receiver_guard Optional receiver narrowing evidence.
     def _visit_function_if(self, node, receiver_guard):
+        self._start_inheritance_path()
         scope_base = self.current_scope().snapshot()
         left_sources = self._direct_branch_assignment_sources(node.body)
         right_sources = self._direct_branch_assignment_sources(node.orelse)
 
         self._visit_guarded_nodes(node.body, receiver_guard, node.test)
+        inheritance_left = self._inheritance_path()
+        self._restore_inheritance_path()
         names = set(left_sources) | set(right_sources)
         # Restore only the independent mapping facts before the other branch.
         # The established ownership visitor retains its existing merge policy.
@@ -636,6 +670,8 @@ class SingleFileControlFlowMixin:
                         scope_base.get(name), "mapping_value", None))
         for statement in node.orelse:
             self.visit(statement)
+
+        inheritance_right = self._inheritance_path()
 
         # No mapping join is claimed after a conditional rebind. Captured
         # calls inside each branch still have their branch-local evidence.
@@ -684,6 +720,7 @@ class SingleFileControlFlowMixin:
                 self.instance_attrs[
                     (self._class_stack[-1], name)
                 ] = merged_source
+        self._finish_inheritance_path(inheritance_left, inheritance_right)
 
     ## Collect direct assignment RHS sources from branch statements.
     ## 收集分支语句中直接赋值右值的来源。
@@ -877,8 +914,30 @@ class SingleFileControlFlowMixin:
     def visit_IfExp(self, node):
         self.visit(node.test)
         receiver_guard = self._resolve_receiver_owner_guard(node.test)
+        self._start_inheritance_path()
         self._visit_guarded_nodes((node.body,), receiver_guard)
+        left = self._inheritance_path()
+        left_value = self._inheritance_values(node.body)
+        self._restore_inheritance_path()
         self.visit(node.orelse)
+        right = self._inheritance_path()
+        right_value = self._inheritance_values(node.orelse)
+        self._finish_inheritance_path(left, right)
+        if left_value or right_value:
+            self._inheritance_expressions[node] = merge_values(left_value, right_value)
+
+    ## Visit optional boolean operands without leaking a definite rebind.
+    ## 访问可能被短路跳过的布尔操作数，避免产生确定的重新绑定。
+    #
+    #  @param node Boolean operation.
+    #  @return None.
+    def visit_BoolOp(self, node):
+        self.visit(node.values[0])
+        # Each later operand may be skipped by short circuit evaluation.
+        for value in node.values[1:]:
+            self._start_inheritance_path()
+            self.visit(value)
+            self._finish_inheritance_path(None, self._inheritance_path())
 
     ## Check whether an If node guards on TYPE_CHECKING.
     ## 判断 If 节点是否以 TYPE_CHECKING 为条件。
@@ -903,13 +962,13 @@ class SingleFileControlFlowMixin:
     #  @return None.
     #
     #  At module level, each except handler and the else clause are treated
-    #  as independent branches merged conservatively.  At function level,
-    #  falls back to generic_visit (deferred to Phase 6 CFG).
+    #  as independent branches merged conservatively. Function handlers
+    #  may observe any binding reached before a throwing statement.
     #
     #  @param node The Try AST node.
     def visit_Try(self, node):
         if self.current_scope().kind != SCOPE_MODULE:
-            self.generic_visit(node)
+            self._visit_inheritance_try(node)
             return
 
         scope_base = self.current_scope().snapshot()
@@ -957,6 +1016,34 @@ class SingleFileControlFlowMixin:
         for stmt in node.finalbody:
             self.visit(stmt)
 
+    ## Visit a try statement with separate inheritance paths for its handlers.
+    ## 访问 try 语句并为其异常处理器保留独立的继承路径。
+    #
+    #  @param node Try statement.
+    #  @return None.
+    def _visit_inheritance_try(self, node):
+        self._start_inheritance_path(track_changes=True)
+        for stmt in node.body:
+            self.visit(stmt)
+        exceptional = self._inheritance_path(include_changes=True)
+        for stmt in node.orelse:
+            self.visit(stmt)
+        paths = [self._inheritance_path()]
+        for handler in node.handlers:
+            self._restore_inheritance_path(exceptional)
+            if handler.type:
+                self.visit(handler.type)
+            if handler.name:
+                self._set_inheritance_values(handler.name, (None,))
+            for stmt in handler.body:
+                self.visit(stmt)
+            if handler.name:
+                self._set_inheritance_values(handler.name, (None,))
+            paths.append(self._inheritance_path())
+        self._finish_inheritance_path(*paths)
+        for stmt in node.finalbody:
+            self.visit(stmt)
+
     ## Common handler for all comprehension node types.
     ## 处理所有类型推导式的公共访问逻辑。
     #
@@ -965,17 +1052,55 @@ class SingleFileControlFlowMixin:
     #
     #  @param node A ListComp, SetComp, DictComp, or GeneratorExp AST node.
     def _visit_comprehension(self, node):
-        self.push_scope(SCOPE_COMPREHENSION, "<comprehension>")
+        first = node.generators[0]
+        start = len(self.api_calls)
+        ref_start = len(self.symbol_refs)
+        target_refs = []
+        self.visit(first.iter)
+        self._start_inheritance_path()
+        deferred = isinstance(node, ast.GeneratorExp)
+        optional = False
         for gen in node.generators:
-            target_names = [
-                item.id for item in ast.walk(gen.target)
-                if isinstance(item, ast.Name)
-            ]
-            self.comprehension_targets.update(target_names)
+            if gen is not first:
+                self.visit(gen.iter)
+            items = self._inheritance_loop_items(gen.iter)
             source = self._iter_source(gen.iter)
+            if gen is first:
+                self.push_scope(SCOPE_COMPREHENSION, "<comprehension>")
+            if isinstance(gen.iter, (ast.List, ast.Tuple, ast.Set)):
+                deferred |= not gen.iter.elts
+            else:
+                optional = True
+            optional |= bool(gen.ifs)
+            self.comprehension_targets.update(self._assignment_target_names(gen.target))
+            target_start = len(self.symbol_refs)
             self._target_to_source(gen.target, source)
-        self.generic_visit(node)
+            target_refs.extend(self.symbol_refs[target_start:])
+            del self.symbol_refs[target_start:]
+            if isinstance(gen.target, ast.Name):
+                self._bind_inheritance_iteration(gen.target, items)
+            self.visit(gen.target)
+            for condition in gen.ifs:
+                self.visit(condition)
+        element = len(self.api_calls)
+        element_refs = len(self.symbol_refs)
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            self.visit(node.value)
+        else:
+            self.visit(node.elt)
         self.pop_scope()
+        self._restore_call_order(start, element, element, element)
+        # The public view lists all target bindings before the element and generator expressions.
+        # 公开视图先列出所有目标绑定，再列出元素与生成器表达式中的符号。
+        refs = self.symbol_refs
+        refs[ref_start:] = target_refs + refs[element_refs:] + refs[ref_start:element_refs]
+        if deferred:
+            self._finish_inheritance_path(None)
+        elif optional:
+            self._finish_inheritance_path(None, self._inheritance_path())
+        else:
+            self._finish_inheritance_path(self._inheritance_path())
 
     ## Visit a ListComp node and bind loop variables to the iterator source.
     ## 访问 ListComp 并将循环变量绑定到迭代器来源。
